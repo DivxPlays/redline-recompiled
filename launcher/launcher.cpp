@@ -1010,12 +1010,7 @@ static DWORD WINAPI build_thread(void *arg) {
     snprintf(functions, sizeof functions, "%s\\Forza.functions.json", analysis);
     snprintf(symbols, sizeof symbols, "%s\\Forza.symbols.json", analysis);
     snprintf(hle, sizeof hle, "runtime\\profiles\\%s\\hle.txt", profile_name(g_source_profile));
-    WIN32_FILE_ATTRIBUTE_DATA address_profile_time = {}, functions_time = {};
-    int rescan_functions = !GetFileAttributesExA("runtime\\forza_addresses.h", GetFileExInfoStandard,
-                                                  &address_profile_time) ||
-                           !GetFileAttributesExA(functions, GetFileExInfoStandard, &functions_time) ||
-                           CompareFileTime(&address_profile_time.ftLastWriteTime, &functions_time.ftLastWriteTime) > 0;
-    if (rescan_functions) {
+    if (!exists(functions)) {
         snprintf(cmd, sizeof cmd, "%s tools\\find_functions.py \"%s\" \"%s\"", PYTHON, xbe, functions);
         if (run(cmd)) goto done;
     }

@@ -1,6 +1,7 @@
 /* Shared declarations between the loader (main.c) and the kernel HLE (kernel.c). */
 #pragma once
 #include "x86.h"
+#include "forza_addresses.h"
 
 /* a per-thread variable: clang's mingw target (the zig build) ignores __declspec(thread) and made them globals that
  * every thread shared */
