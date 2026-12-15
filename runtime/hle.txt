@@ -24,7 +24,7 @@ IDirectSound_GetEffectData
 IDirectSound_GetOutputLevels
 IDirectSound_DownloadEffectsImage
 XAudioSetEffectData
-0x3F1872 DirectSoundUseFullHRTF
+0x3F12F2 DirectSoundUseFullHRTF
 IDirectSound_CreateSoundBuffer
 DirectSoundCreateBuffer
 IDirectSoundBuffer_Play
