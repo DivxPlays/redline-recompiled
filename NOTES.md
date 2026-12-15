@@ -32,7 +32,15 @@ Plain XISO (no video partition), 1234 files, 3.57 GB.
 | `XBLA/Default.xbe` | XBLA demo launcher | ignore |
 
 ## Forza.xbe
-- Retail, base 0x10000, image size 0x620480, entry **0x002693D1**, kernel thunk 0x00486300 (start of .rdata), TLS 0x4CEC54
+- Both supported XBEs are retail title 4D53006E, version 70, base 0x10000. Their entry points differ: USA Rev 1 is
+  **0x002693D1** and World is **0x00268EB5**. The launcher and build tools identify the edition by exact SHA-1, not
+  by the certificate region mask or title/version fields:
+
+  | Edition | SHA-1 | Entry point |
+  |---|---|---:|
+  | USA Rev 1 | `e60a968e7ea73a1065b87dc1120f0b02e2eb1b58` | `0x002693D1` |
+  | World | `013ce5887f4fc9185fc4f3a4cbbd30a74aa3b5b6` | `0x00268EB5` |
+
 - Build path: `c:\sd\Racing\Forza\Dev\src\xbox\Game\Rtx\ForzaRTX.exe`
 - XDK **5849** for every library (the final XDK, best supported by existing HLE signature databases)
 - Linked libs: XAPILIB, D3D8, D3DX8, XGRAPHC, DSOUND, XBOXKRNL, XACTENG, XVOICE, VOICMAIL, XONLINES, LIBCPMT, LIBCMT
@@ -43,15 +51,35 @@ Plain XISO (no video partition), 1234 files, 3.57 GB.
 
 ## Approach: full static recompilation (x86-32 -> C -> x64)
 
+### Edition profiles
+
+USA Rev 1 and World are separate executable builds with different guest virtual addresses. Keep those addresses in
+`runtime/forza_addresses.h` under the matching `RECOMP_FORZA_PROFILE` section. Runtime code should refer to the
+`FORZA_*` profile macros instead of embedding edition-specific addresses. The profile also names lifted originals and
+their exports, UI vtables/assets, controller data, frame timing globals, XBE entry point and any discovery seeds.
+
+Each edition has an HLE list at `runtime/profiles/usa/hle.txt` or `runtime/profiles/world/hle.txt`. HLE lines can use
+symbol names resolved from that edition's symbol analysis, or `@FORZA_ADDR_NAME FunctionName` to bind a named address
+macro. `tools/lift.py` detects the XBE SHA-1 and selects the corresponding HLE list and address macros. It rejects an
+explicit HLE list for the other edition. The old `runtime/hle.txt` path remains only as a compatibility alias that the
+lifter redirects to the detected edition's list.
+
+The launcher keeps lifted-function and symbol analysis in `analysis/<edition>/`, passes the selected edition to
+`tools/build.py`, and records both the program version and edition in `build/built_version.txt`. Runtime and game object
+files live under edition-specific directories (`build/runtime/<edition>`, `build/recomp/<edition>` or their
+`build/zig/<edition>/` equivalents). When changing editions, do not reuse the other edition's analysis or object files.
+The USA discovery seed `FORZA_DISCOVERY_SEED_1` preserves the callback at 0x241430; World uses its two additional
+seeds in the same profile header. The launcher rescans functions when that header is newer than the cached analysis.
+
 Pipeline:
 ```
 python tools/xiso_extract.py <iso> game
 python tools/find_functions.py game/Forza.xbe analysis/<edition>/Forza.functions.json
 python tools/oovpa_pp.py
 python tools/find_symbols.py game/Forza.xbe build/oovpa third_party/nxdk/xboxkrnl.exe.def analysis/<edition>/Forza.symbols.json
-python tools/lift.py game/Forza.xbe analysis/<edition>/Forza.functions.json recomp --symbols analysis/<edition>/Forza.symbols.json
-python tools/build.py --profile <usa|world>      (the launcher detects and passes this automatically)
-build\forza.exe game       (KTRACE=1 traces every kernel call; KWATCH=<hex addr> reports writes to a dword)
+python tools/lift.py game/Forza.xbe analysis/<edition>/Forza.functions.json recomp --hle runtime/profiles/<edition>/hle.txt --symbols analysis/<edition>/Forza.symbols.json
+python tools/build.py --zig --profile <usa|world> (the launcher detects and passes the edition automatically)
+build\redline.exe game     (KTRACE=1 traces every kernel call; KWATCH=<hex addr> reports writes to a dword)
 ```
 
 HLE (host replacements): a function listed in the selected edition's profile file is lifted as a thunk `f_X -> hle_<Name>(c)`; the
