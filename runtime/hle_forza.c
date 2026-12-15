@@ -754,8 +754,8 @@ static uint32_t make_screen(X86Ctx *c, int screen) {
     M8(s + 0x2158) = 1; /* no hidden "Network Cockpit" row, which a left stick click adds to a page of six (0x15AB80) */
     for (int r = 0; r < g_nrows; r++)
         if (g_rows[r].screen == screen) {
-            /* the HUD/UI icon (5); an achievement not yet earned an empty one (0: the set has no tick) */
-            uint32_t icon = g_rows[r].kind == R_ACH && !achieve_has(g_rows[r].i) ? 0 : 5;
+            /* Icon 2 is the standard vertical options-list row. Icon 5 is a footer/action icon in World. */
+            uint32_t icon = 2;
             uint32_t h = add_item(c, s, MY_ID + 2 + 2 * r, icon, row_chosen);
             g_holders[g_nholders % 1024].holder = h, g_holders[g_nholders % 1024].row = r, g_nholders++;
         }
