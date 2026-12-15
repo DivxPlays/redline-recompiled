@@ -949,9 +949,7 @@ static void starting_settings(const char *card, unsigned mb) {
 
 static DWORD WINAPI build_thread(void *arg) {
     (void)arg;
-    char game[MAX_PATH], xbe[MAX_PATH], cmd[2048], analysis[MAX_PATH], functions[MAX_PATH], symbols[MAX_PATH], hle[MAX_PATH];
-    WIN32_FILE_ATTRIBUTE_DATA address_profile_time = {}, functions_time = {};
-    int rescan_functions;
+    char game[MAX_PATH], xbe[MAX_PATH], cmd[2048];
     int ok = 0;
     game_dir(game);
     step(0);
@@ -974,15 +972,18 @@ static DWORD WINAPI build_thread(void *arg) {
     game_xbe_path(game, xbe, sizeof xbe);
     post_log("Forza.xbe is Forza Motorsport (%s).\r\n", profile_name(g_source_profile));
     step(3);
+    char analysis[MAX_PATH];
     snprintf(analysis, sizeof analysis, "analysis\\%s", profile_name(g_source_profile));
     CreateDirectoryA("analysis", NULL), CreateDirectoryA(analysis, NULL);
+    char functions[MAX_PATH], symbols[MAX_PATH], hle[MAX_PATH];
     snprintf(functions, sizeof functions, "%s\\Forza.functions.json", analysis);
     snprintf(symbols, sizeof symbols, "%s\\Forza.symbols.json", analysis);
     snprintf(hle, sizeof hle, "runtime\\profiles\\%s\\hle.txt", profile_name(g_source_profile));
-    rescan_functions = !GetFileAttributesExA("runtime\\forza_addresses.h", GetFileExInfoStandard,
-                                              &address_profile_time) ||
-                       !GetFileAttributesExA(functions, GetFileExInfoStandard, &functions_time) ||
-                       CompareFileTime(&address_profile_time.ftLastWriteTime, &functions_time.ftLastWriteTime) > 0;
+    WIN32_FILE_ATTRIBUTE_DATA address_profile_time = {}, functions_time = {};
+    int rescan_functions = !GetFileAttributesExA("runtime\\forza_addresses.h", GetFileExInfoStandard,
+                                                  &address_profile_time) ||
+                           !GetFileAttributesExA(functions, GetFileExInfoStandard, &functions_time) ||
+                           CompareFileTime(&address_profile_time.ftLastWriteTime, &functions_time.ftLastWriteTime) > 0;
     if (rescan_functions) {
         snprintf(cmd, sizeof cmd, "%s tools\\find_functions.py \"%s\" \"%s\"", PYTHON, xbe, functions);
         if (run(cmd)) goto done;
