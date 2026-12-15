@@ -15,7 +15,8 @@
 - `README.md` — for players: what they need, install, controls, settings, the optional packs, credits
 - `tools/package.py` — the release zip (`dist/RedlineRecompiled-<version>.zip`: git archive HEAD + the launcher;
   fails if the author's address or the home folder path is in any file)
-- `runtime/hle.txt` — guest functions replaced by host code (`hle_<Name>` in `runtime/hle_*.c`)
+- `runtime/forza_addresses.h` — USA Rev 1 and World guest address profiles, selected by exact XBE SHA-1
+- `runtime/profiles/<edition>/hle.txt` — HLE entry points for that edition; entries refer to named address macros
 - `runtime/` — host side: `main.c` loader, `kernel.c` kernel HLE + dispatch, `thread.c` threads/sync/DPCs/timers,
   `file.c` file system, `runtime.c` indirect dispatch, `x86.h` CPU state + helpers
 - Never commit (copyrighted or generated): `game/`, `analysis/`, `recomp/`, `build/`, `hdd/`, the ISO/7z
@@ -31,7 +32,15 @@ Plain XISO (no video partition), 1234 files, 3.57 GB.
 | `XBLA/Default.xbe` | XBLA demo launcher | ignore |
 
 ## Forza.xbe
-- Retail, base 0x10000, image size 0x620480, entry **0x002693D1**, kernel thunk 0x00486300 (start of .rdata), TLS 0x4CEC54
+- Both supported XBEs are retail title 4D53006E, version 70, base 0x10000. Their entry points differ: USA Rev 1 is
+  **0x002693D1** and World is **0x00268EB5**. The launcher and build tools identify the edition by exact SHA-1, not
+  by the certificate region mask or title/version fields:
+
+  | Edition | SHA-1 | Entry point |
+  |---|---|---:|
+  | USA Rev 1 | `e60a968e7ea73a1065b87dc1120f0b02e2eb1b58` | `0x002693D1` |
+  | World | `013ce5887f4fc9185fc4f3a4cbbd30a74aa3b5b6` | `0x00268EB5` |
+
 - Build path: `c:\sd\Racing\Forza\Dev\src\xbox\Game\Rtx\ForzaRTX.exe`
 - XDK **5849** for every library (the final XDK, best supported by existing HLE signature databases)
 - Linked libs: XAPILIB, D3D8, D3DX8, XGRAPHC, DSOUND, XBOXKRNL, XACTENG, XVOICE, VOICMAIL, XONLINES, LIBCPMT, LIBCMT
@@ -42,18 +51,38 @@ Plain XISO (no video partition), 1234 files, 3.57 GB.
 
 ## Approach: full static recompilation (x86-32 -> C -> x64)
 
+### Edition profiles
+
+USA Rev 1 and World are separate executable builds with different guest virtual addresses. Keep those addresses in
+`runtime/forza_addresses.h` under the matching `RECOMP_FORZA_PROFILE` section. Runtime code should refer to the
+`FORZA_*` profile macros instead of embedding edition-specific addresses. The profile also names lifted originals and
+their exports, UI vtables/assets, controller data, frame timing globals, XBE entry point and any discovery seeds.
+
+Each edition has an HLE list at `runtime/profiles/usa/hle.txt` or `runtime/profiles/world/hle.txt`. HLE lines can use
+symbol names resolved from that edition's symbol analysis, or `@FORZA_ADDR_NAME FunctionName` to bind a named address
+macro. `tools/lift.py` detects the XBE SHA-1 and selects the corresponding HLE list and address macros. It rejects an
+explicit HLE list for the other edition. The old `runtime/hle.txt` path remains only as a compatibility alias that the
+lifter redirects to the detected edition's list.
+
+The launcher keeps lifted-function and symbol analysis in `analysis/<edition>/`, passes the selected edition to
+`tools/build.py`, and records both the program version and edition in `build/built_version.txt`. Runtime and game object
+files live under edition-specific directories (`build/runtime/<edition>`, `build/recomp/<edition>` or their
+`build/zig/<edition>/` equivalents). When changing editions, do not reuse the other edition's analysis or object files.
+The USA discovery seed `FORZA_DISCOVERY_SEED_1` preserves the callback at 0x241430; World uses its two additional
+seeds in the same profile header. The launcher rescans functions when that header is newer than the cached analysis.
+
 Pipeline:
 ```
 python tools/xiso_extract.py <iso> game
-python tools/find_functions.py game/Forza.xbe analysis/Forza.functions.json
+python tools/find_functions.py game/Forza.xbe analysis/<edition>/Forza.functions.json
 python tools/oovpa_pp.py
-python tools/find_symbols.py game/Forza.xbe build/oovpa third_party/nxdk/xboxkrnl.exe.def analysis/Forza.symbols.json
-python tools/lift.py game/Forza.xbe analysis/Forza.functions.json recomp --hle runtime/hle.txt --symbols analysis/Forza.symbols.json
-python tools/build.py      (Visual Studio, first build ~2 min, then incremental; --zig: the players' build, ~1.5 min)
-build\forza.exe game       (KTRACE=1 traces every kernel call; KWATCH=<hex addr> reports writes to a dword)
+python tools/find_symbols.py game/Forza.xbe build/oovpa third_party/nxdk/xboxkrnl.exe.def analysis/<edition>/Forza.symbols.json
+python tools/lift.py game/Forza.xbe analysis/<edition>/Forza.functions.json recomp --hle runtime/profiles/<edition>/hle.txt --symbols analysis/<edition>/Forza.symbols.json
+python tools/build.py --zig --profile <usa|world> (the launcher detects and passes the edition automatically)
+build\redline.exe game     (KTRACE=1 traces every kernel call; KWATCH=<hex addr> reports writes to a dword)
 ```
 
-HLE (host replacements): a function listed in `runtime/hle.txt` is lifted as a thunk `f_X -> hle_<Name>(c)`; the
+HLE (host replacements): a function listed in the selected edition's profile file is lifted as a thunk `f_X -> hle_<Name>(c)`; the
 original lifted body stays available as `o_X` so host code can wrap it. Host functions read stack args at
 `[esp+4..]` and must pop them like the guest callee (stdcall/thiscall `ret n`).
 
@@ -143,8 +172,7 @@ histogram (`nv2a_report`).
 **Done for 0.4.0 (2026-12-24):** the README keeps 0.3.0's design, with four new sections and buttons. Its new pictures
 come from the game's own F9 (no version in the corner, so they don't age; achievement.jpg can't, F9 leaves the pop-up
 out) and, for the launcher, a scratch folder with an empty build; both views of the race are one frozen frame. The
-trailer is on the release since the same day: hype-cuts again, cut to "Run" by Noah Giesler (CC BY 4.0, credited on its
-end card and in the release notes).
+trailer is still 0.3.0's.
 **Done for 0.3.0 (2026-11-12):** the owner chose the README design (14 Big Numbers, 16 Image Buttons, with a FAQ)
 and the trailer style (hype-cuts) from a page of 8 + 7 + 8 options; docs/look.md records them.
 Works: boot, intro, title, profiles, main menu, Arcade and Free Run races (Maple Valley, Silverstone, Tsukuba),
@@ -561,7 +589,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     16:9, off centre and cut off at 32:9, a black box where the car had been. texture_target() now never matches a
     compressed or palettised format (I8, DXT1/3/5: no render target is one); render_draw's rt_read uses it too, so
     the picture is a 2D draw (the middle 16:9 at ultrawide). Checked at 32:9 and 16:9.
-  - **#22 "fails to download python"** (2026-11-11, on 0.2.1; the #18 reporter, whose Visual Studio
+  - **#22 "fails to download python"** (Mungr3ss, 2026-11-11, on 0.2.1; the #18 reporter, whose Visual Studio
     error 0.2.0 fixed): Build stops at the first tool, "The download failed (error 800C0008)" (INET_E_DOWNLOAD_FAILURE),
     while the same python.org file downloads in their Firefox. fetch_tools() uses URLDownloadToFile, which goes
     through Internet Explorer's settings (proxy, security zones, TLS options) and its download cache; Firefox uses
@@ -582,7 +610,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     "zig 0.14.1 (the C compiler), 5 of 82 MB" from the file's size every 0.5 s. Cancel during a slow download stops in
     1.1 s, curl's or Windows' (its partial download.zip deleted). The update check's answer is ~10 KB with TLS: 11 s at
     1 KB/s; at 150 B/s curl is stopped at 30 s, silently, the launcher responsive throughout (it needs ~350 B/s).
-  - **#23 "Unknown error"** (2026-11-11): two logs.
+  - **#23 "Unknown error"** (tfundeca, 2026-11-11, Portuguese Windows, 18 GB free on C:, which is enough): two logs.
     - C1002 on funcs_039.c in `C:\Games\RedlineRecompiled-0.1.0`, which they took for the new version. The log runs
       `py -3` and Visual Studio's cl, which only 0.1.0's launcher does (0.2.x runs build\tools' Python and
       `build.py --zig`), so 0.1.0's launcher and lift.py ran: the 0.2.2 zip didn't replace them (unzipped elsewhere,
@@ -595,7 +623,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
       its start to every seek. Tested on made-up images (an XISO; a full-disc one at 0x18300000, which the old code
       failed with the player's message; junk: "This .iso is not an Xbox disc image") and on the owner's XISO
       (identical to game\, Forza.xbe's SHA-1 right). Not tried on a real full-disc dump of Forza.
-  - **#24 "Square Shadow Under Car"** (2026-11-12, on 0.2.2): night tracks (Tokyo, Pacific Shipyards;
+  - **#24 "Square Shadow Under Car"** (markmepage-ui, 2026-11-12, on 0.2.2): night tracks (Tokyo, Pacific Shipyards;
     not Sunset Peninsula), texture pack on or off; the owner also saw the road's light wrong on Tokyo. Already in
     0.1.0's sweep. At night a race lights its road through a 640x480 light buffer (one of the three screen targets,
     drawn first each frame): cleared to 0x3F3F3F, the road pieces, the car's flattened silhouette multiplied in
@@ -645,7 +673,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     saved broken stays so until the game draws that car again: repainting it does (Garage > Customize Paint: the
     Acura's slot 0 was drawn again, brown). Not checked: the player's own profile and situation (what put a bigger
     surface at that address first).
-  - **#28 "Various visual bugs"** (2026-11-12, on 0.2.3; six screenshots), three things:
+  - **#28 "Various visual bugs"** (tfundeca, 2026-11-12, on 0.2.3; six screenshots), three things:
     1) In a race, the HUD's car status box (tyres and damage, right of the lap times) shows a grey box with part of a
        car's side view where its drivetrain diagram belongs (engine, steering wheel, axles: what it shows here).
        Mechanism found, not the player's exact case: a target the game reads back (a car's icon, a paint job) hands
@@ -837,16 +865,16 @@ Not for 0.1: Xbox Live (never), System Link, DES.
   - **Mouse steering / camera** (#7, from Stilwater): if added, drive the game's own steering or camera update from
     the mouse's movement, not the stick (a stick's dead zone and acceleration make it feel like one). The camera:
     on the roadmap ("Mouse camera look", below).
-- From Reddit (r/decomps 1xp5sxc, 33K views, 26 comments; r/recomps 1xp61gv; read
+- From Reddit (r/decomps 1xp5sxc, 33K views, 26 comments; r/recomps 1xp61gv; read from the owner's PDFs
   2026-11-08, a few comments cut at page breaks):
-  - **The build tools**: "The Visual Studio C++ build tools
+  - **The build tools** (moesengott_, Turbulent-Pomelo8480, MaleficentBasket): "The Visual Studio C++ build tools
     were not found..." read as "the launcher fails to download some build tools; never had this with any other
     recomp"; "need to do as other recomps, that don't ask for Visual Studio desktop development C++, almost 7 GB
     download, Python etc." The simpler-requirements item above; until then the launcher's message should say it
     downloads nothing itself and what to install.
   - **Asked for a built copy** ("mine gave errors, can you upload it and send it to me"): never (nothing of the game
     ships); the C1002 fix and the simpler build are the answer.
-  - **Import saves from xRevive** (wants their xRevive save, "a bit different"):
+  - **Import saves from xRevive** (Ill_Excitement_8052, in Portuguese: wants their xRevive save, "a bit different"):
     xRevive is another, closed-source PC version of Forza Motorsport; its save format would have to be studied
     (a player's own save files only).
   - **Micro-stutter in races**: the owner replied he'd fix it in the next update; with the hitches above.
@@ -1094,9 +1122,6 @@ A review of everything since 0.3.0 found 24 faults, all fixed; what is worth kno
   0.3.0 with its files kept. The bar stands at 83% while compiling, about 8 of those 13 min, as in 0.3.0: build.py prints no count.
   All three again after the lettering fix (2026-12-24, 12 min, into the showroom, without an upscaler); the players' compiler's
   build raced here with DLSS and FSR 3. Two test games at once with Blender running starve one of them: time them one by one.
-  **The released zip** (2026-12-24): all three passed, but with other programs busy here the build took 21 min. The first run
-  stopped at 83% after its 14 min and still said PASS: that verdict only means no error window. Give the build run
-  `-Wait 1620`, and count it only when sandbox_build.log has "Done: press Play" and the game's pictures are there.
 - Known and left: texhash.dll (texextract.py) and the function lists are judged by file times or by being there; a .c file
   taken out in a later release stays in a player's folder and is still compiled; the launcher at 1080p and 200% covers the
   lower third of Build.
@@ -1104,7 +1129,8 @@ A review of everything since 0.3.0 found 24 faults, all fixed; what is worth kno
 ### To do for 0.4 (chosen by the owner 2026-11-14: "the biggest update yet")
 Plan "Lights, camera, wheel", from 14 studies, each challenged, and a judge panel of three plans. Windows only (the
 Steam Deck is parked, below). Anything that can't be checked here ships labelled beta or experimental, off by default.
-**Released 2026-12-24 as v0.4.0-alpha**, on the owner's yes. What is still open below is for the next version.
+Nothing goes to GitHub until the owner says 0.4.0 is ready (the #31 and #29 fixes wait for it too: no 0.3.1 unless
+the #31 reporter's card turns out to be an 11_0 one).
 - **Photo Mode in replays, and a screenshot key everywhere, done 2026-12-23** (runtime/photo.c; `python tools/test_photo.py`
   checks the camera and the pictures without the game).
   - **The camera** is the game's own CCamFree, number 5 of its 18 (vtable 0x49A134, at manager+0x2BC: place +4, forward +0x10,
