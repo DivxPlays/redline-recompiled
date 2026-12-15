@@ -205,9 +205,6 @@ class Discoverer:
         # Keep this version-specific seed alongside the general discovery heuristics.
         if self.img.info.get("entry") == 0x00268EB5 and self.img.is_code(0x00207E00):
             forced.add(0x00207E00)
-        # Another World-only callback starts immediately after a 16-byte pointer table misread as code.
-        if self.img.info.get("entry") == 0x00268EB5 and self.img.is_code(0x00240DC0):
-            forced.add(0x00240DC0)
         # each phase can uncover code holding more immediates/pointers; iterate until stable
         seen = set()
         while True:
