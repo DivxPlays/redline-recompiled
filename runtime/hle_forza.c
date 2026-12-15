@@ -13,7 +13,7 @@
 
 #define ARG(i) M32(c->esp + 4 + 4 * (i))
 
-/* World 0x1D9010, bool __thiscall DisplayMode::Supported(max_width): the check Forza's display-mode picker runs
+/* 0x1D96C0, bool __thiscall DisplayMode::Supported(max_width): the check Forza's display-mode picker (0x1DA960) runs
  * over its table {width, height, progressive, widescreen}: 1920x1080i, 1280x720p, 720x480p/i wide, 640x480p/i.
  * Every caller caps the width at 640, so retail Forza never leaves 480 lines though the table and engine hold HD
  * modes. This is the original check with the cap raised to the VIDEOMODE asked for (720: 1280, 1080: 1920); the
@@ -33,10 +33,10 @@ void hle_ForzaDisplayModeSupported(X86Ctx *c) {
     c->esp += 8; /* return address and the argument */
 }
 
-/* Frame rate (FRAME RATE: 30, 60, 120, 144). World Forza paces itself by three values: the refresh rate
- * (0x554950: 60, 50 for PAL), vblanks per frame (0x554944, 2 in the image), and from them D3D's presentation
- * interval and each frame's time step (0x1D9660 divides vblanks per frame by refresh; frame-time mode at 0x51835C):
- * a fixed 1/30 s, so the game is locked at 30 and a
+/* Frame rate (FRAME RATE: 30, 60, 120, 144). Forza paces itself by three values: the refresh rate (0x554F30: 60, 50
+ * for PAL), vblanks per frame (0x554F24, 2 in the image), and from them D3D's presentation interval (0x1D95C0 builds
+ * TWO_OR_IMMEDIATE into 0x5DA300, which 0x3B84B0 copies to D3D's 0x3C8F2C) and each frame's time step (0x1D9D10:
+ * vblanks per frame / refresh, frame-time mode 0 at 0x5188FC): a fixed 1/30 s, so the game is locked at 30 and a
  * frame drawn late slows it. Above 30, vblanks per frame is 1 (ONE_OR_IMMEDIATE: every vblank may bring a frame), the
  * vblank runs at the rate chosen (thread.c), and the refresh the step divides by follows how many vblanks the last
  * frame actually took (144 / 3 = 48: 1/48 s), so the game keeps real time at whatever rate it manages. Not vblanks
@@ -48,9 +48,6 @@ static int g_fps, g_autodrive;
 /* World moved these globals from the USA image: vblanks per frame and refresh denominator. */
 #define FORZA_VBLANKS_PER_FRAME 0x554944u
 #define FORZA_REFRESH_RATE      0x554950u
-#define FORZA_WIDEN_ASPECT_4_3  0x495784u
-#define FORZA_WIDEN_ASPECT_16_9 0x49578Cu
-#define FORZA_WIDEN_ASPECT_32_9 0x495790u
 
 /* FRAME RATE AUTO: the refresh rate of the screen the window opens on, so each frame is on screen for one refresh (60
  * a second on a 144 Hz screen without G-Sync / FreeSync showed each for 2 and 3 refreshes in turn: a judder). Windows
@@ -90,8 +87,7 @@ void forza_init(void) {
      * the game keeps the vertical view and sees more to the sides. The showroom's (0x33AB9E: viewport width / height
      * x 0x495CD4, the 4:3 aspect, which is how much wider a 16:9 screen shows a pixel than 640x480 does) too; the
      * 4:3 camera's other two reads of it (0x95A92, 0x1DA9E7) are for a 4:3 picture, which ULTRAWIDE leaves alone */
-    MF32(FORZA_WIDEN_ASPECT_16_9) *= render_widen(), MF32(FORZA_WIDEN_ASPECT_32_9) *= render_widen(),
-    MF32(FORZA_WIDEN_ASPECT_4_3) *= render_widen();
+    MF32(0x495CDCu) *= render_widen(), MF32(0x495CE0u) *= render_widen(), MF32(0x495CD4u) *= render_widen();
 }
 
 /* AUTODRIVE=1 (testing): the player's car drives itself, so a script can finish races (results, replays, career
@@ -134,7 +130,7 @@ static uint16_t accel_slip_rumble(float slip) {
 }
 static uint32_t g_trigger_player_car;
 static uint32_t g_trigger_seen_base[32];
-/* The World game's own four-wheel slip pass (0x2C4C0): aggregate its result once per four wheels. */
+/* The game's own four-wheel slip pass (0x2C410): aggregate its result once per four wheels. */
 extern GuestFn o_0002C4C0;
 void hle_ForzaWheelSlip(X86Ctx *c) {
     uint32_t base = ARG(0), wheel = ARG(1), result_ctx = c->ecx;
@@ -412,13 +408,13 @@ void forza_vblank(void) {
  * screen built like Options (0x15A870: a title, then items added by 0x198C90(label, description, icon, screen factory,
  * 0)) whose rows are this port's settings and pages of keyboard keys and controller buttons. A row's "factory" (called with ecx = the row's holder, which tells the rows apart) cycles its value in
  * recomp.ini, starts waiting for a new key, or opens a page; one that returns no screen is taken as a return to this
- * one. Menu text is a LocString {own text, -, string table 0x5BAD28, u16 id} resolved by the table's Lookup (0x34180)
+ * one. Menu text is a LocString {own text, -, string table 0x5BB308, u16 id} resolved by the table's Lookup (0x340C0)
  * whenever it is drawn, so ids from 0xF000 up are answered here, with the values as saved. */
 extern GuestFn o_00034180; /* lifted originals */
 extern GuestFn o_0035AB10;
 extern GuestFn o_000982E0;
 
-#define STRINGS 0x5BAD28u /* World UI string table (USA: 0x5BB308; initialized at 0x164630) */
+#define STRINGS 0x5BB308u /* the UI string table */
 #define MY_ID 0xF000u     /* 0: entry and title, 1: its description, then label and description per row
                            * (the game's own string tables stop at id 10010) */
 #define SLOTS 512 /* ids: 2 per row; their strings take SLOTS * 384 bytes of guest memory */
@@ -740,14 +736,14 @@ void hle_ForzaRowChosen(X86Ctx *c) {
 
 /* a new screen of the Options class with the rows of `screen` */
 static uint32_t make_screen(X86Ctx *c, int screen) {
-    uint32_t size = 0x2160, s = guest_call(c, 0x594D0, 1, &size); /* World operator new (USA: 0x59520) */
+    uint32_t size = 0x2160, s = guest_call(c, 0x59520, 1, &size); /* operator new, as 0x35AE60 does */
     if (!s) return 0;
     build_rows();
     uint32_t title = MY_ID;
     for (int r = 0; r < g_nrows; r++)
         if (g_rows[r].kind == R_PAGE && g_rows[r].i == screen) title = MY_ID + 2 + 2 * r;
-    uint32_t a[6] = {0, locstr(0, title), 0x4AC2E0 /* ico_main_options.xpr */, 0x4AC308 /* bkgd_OP_main.xpr */,
-                     locstr(1, 0), 0x4A41A0 /* "UIFullScreenMenu" */};
+    uint32_t a[6] = {0, locstr(0, title), 0x4AC840 /* ico_main_options.xpr */, 0x4AC868 /* bkgd_OP_main.xpr */,
+                     locstr(1, 0), 0x4A4708 /* "UIFullScreenMenu" */};
     c->ecx = s;
     guest_call(c, 0x198960, 6, a);
     M32(s) = 0x4AC7C4, M32(s + 0x28) = 0x4AC74C, M32(s + 0xE0) = 0x4AC744, M32(s + 0xE4) = 0x4AC73C;
@@ -817,7 +813,7 @@ const char *forza_screen(void) { return g_screen; }
 
 int forza_racing(void) { /* the race, or its countdown, on top (any thread) */
     uint32_t top = g_ui ? M32(g_ui + 4) : 0, vt = top ? M32(top) : 0;
-    return vt == 0x495394 || vt == 0x4BC6A4;
+    return vt == 0x4958E4 || vt == 0x4BCC04;
 }
 
 /* its replay (CReplayOverlay over the race). The control bar's top (+0x2A4, in 480 lines) slides up to 385 when shown
@@ -834,7 +830,7 @@ int forza_race_view(void) { return forza_racing() || forza_replay() == 1 || (pho
  * so a draw may go without a shader still compiling (render.c). Not replays, which may be photographed. */
 int forza_throwaway_view(void) {
     uint32_t top = g_ui ? M32(g_ui + 4) : 0, vt = top ? M32(top) : 0;
-    return vt == 0x495394 || vt == 0x4BC6A4 || vt == 0x4BD7BC;
+    return vt == 0x4958E4 || vt == 0x4BCC04 || vt == 0x4BDD1C;
 }
 
 int forza_menu_open(void) {
@@ -854,5 +850,5 @@ int forza_menu_open(void) {
         }
     }
     last = top;
-    return vt != 0x495394 && vt != 0x4BC6A4;
+    return vt != 0x4958E4 && vt != 0x4BCC04;
 }
