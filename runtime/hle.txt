@@ -94,7 +94,7 @@ D3DDevice_UpdateOverlay
 XInitDevices
 XGetDevices
 XGetDeviceChanges
-0x47EB26 XInputOpen
+0x47E5A6 XInputOpen
 XInputClose
 XInputGetCapabilities
 XInputGetState
