@@ -8,12 +8,14 @@ x86_unimpl(), so the output always compiles and the gaps are countable.
 Functions named in an --hle list are not lifted; their body becomes a call to the host function
 hle_<Name>(X86Ctx *c) in runtime/, which must honour the guest calling convention (pop its arguments).
 
-Usage: python tools/lift.py <file.xbe> <functions.json> <out_dir> [--hle runtime/hle.txt --symbols symbols.json]
+Usage: python tools/lift.py <file.xbe> <functions.json> <out_dir> [--hle runtime/profiles/<usa|world>/hle.txt --symbols symbols.json]
                             [--only 0xVA,...]
 """
 import collections
+import hashlib
 import json
 import os
+import re
 import sys
 
 import capstone
@@ -615,7 +617,12 @@ def load_hle(path, symbols_json):
         line = line.split("#")[0].split()
         if not line:
             continue
-        if line[0].startswith("0x"):
+        if line[0].startswith("@"):
+            name = line[0][1:]
+            if name not in addresses:
+                sys.exit(f"HLE list: address macro {name} was not found in the selected profile")
+            hle[addresses[name]] = line[1]
+        elif line[0].startswith("0x"):
             hle[int(line[0], 16)] = line[1]
         elif line[0] in names:
             hle[names[line[0]]] = line[0]
@@ -636,7 +643,17 @@ def main():
         sys.exit(__doc__)
     xbe, funcs_json, out_dir = args
     only = {int(v, 16) for v in opts["--only"].split(",")} if "--only" in opts else None
-    hle = load_hle(opts["--hle"], opts.get("--symbols")) if "--hle" in opts else {}
+    profile = detect_profile(xbe)
+    runtime_dir = os.path.join(os.path.dirname(__file__), "..", "runtime")
+    hle_path = opts.get("--hle") or os.path.join(runtime_dir, "profiles", profile, "hle.txt")
+    legacy_hle = os.path.normcase(os.path.abspath(hle_path)) == os.path.normcase(
+        os.path.abspath(os.path.join(runtime_dir, "hle.txt")))
+    if legacy_hle:
+        hle_path = os.path.join(runtime_dir, "profiles", profile, "hle.txt")
+    if os.path.basename(os.path.dirname(hle_path)).lower() != profile:
+        sys.exit(f"{xbe} is {profile}, but {hle_path} selects another HLE profile")
+    print(f"detected {profile} Forza XBE; using {hle_path}")
+    hle = load_hle(hle_path, opts.get("--symbols"), load_profile_addresses(profile))
     img = Image(xbe)
     funcs = load_json(funcs_json)
     entries = {f["entry"] for f in funcs}
