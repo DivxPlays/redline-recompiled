@@ -32,7 +32,7 @@ VSWHERE = os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft Visual Studio\Insta
 CFLAGS = ["/nologo", "/c", "/MP", "/O2", "/W3", "/wd4101", "/wd4102", "/wd4244", "/wd4146", "/wd4100",
           "/D_CRT_SECURE_NO_WARNINGS", "/Iruntime", "/Ithird_party/SDL3/include", "/Ithird_party/dlss/include",
           "/Ithird_party/fsr/api/include",  # the FSR SDK's own layout: its headers include each other by it
-          "/Ithird_party/fsr/upscalers/include", "/Ithird_party/zlib/zlib-1.3.1"]
+          "/Ithird_party/fsr/upscalers/include"]
 # the upscalers' vendor files (tools/fetch_sdks.py downloads them: not in the repository) and the DLLs the game needs
 SDK_DLLS = ["third_party/dlss/bin/nvngx_dlss.dll", "third_party/fsr/bin/amd_fidelityfx_loader_dx12.dll",
             "third_party/fsr/bin/amd_fidelityfx_upscaler_dx12.dll"]
@@ -40,7 +40,7 @@ SDK_DLLS = ["third_party/dlss/bin/nvngx_dlss.dll", "third_party/fsr/bin/amd_fide
 ZIG = os.path.join(ROOT, "build", "tools", "zig-0.14.1", "zig-x86_64-windows-0.14.1", "zig.exe")
 ZIG_FLAGS = ["-target", "x86_64-windows-gnu", "-O2", "-g", "-gcodeview", "-D_CRT_SECURE_NO_WARNINGS", "-Iruntime",
              "-Ithird_party/SDL3/include", "-Ithird_party/dlss/include", "-Ithird_party/fsr/api/include",
-             "-Ithird_party/fsr/upscalers/include", "-Ithird_party/zlib/zlib-1.3.1", "-Wno-everything"]
+             "-Ithird_party/fsr/upscalers/include", "-Wno-everything"]
 # what the runtime's #pragma comment(lib) names, which zig's linker does not read (onecore and synchronization by the
 # API sets that hold VirtualAlloc2, MapViewOfFile3 and WaitOnAddress)
 ZIG_LIBS = ["-ld3d11", "-ld3d12", "-ld3dcompiler_47", "-ldbghelp", "-ldxgi", "-ldxguid", "-lgdi32", "-lmfplat",
@@ -58,6 +58,18 @@ def vcvars():
                               r"VC\Auxiliary\Build\vcvars64.bat"], capture_output=True, text=True).stdout.split("\n")
         if out[0].strip():
             return out[0].strip()
+    cache = os.path.join(ROOT, "build", "vcvars.json")
+    if os.path.exists(cache):
+        saved = json.load(open(cache))
+        bat = saved.get("vcvars", "")
+        if bat and os.path.exists(bat) and has_cl(saved.get("env", {})):
+            return bat
+    for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+        if not root:
+            continue
+        found = sorted(glob.glob(os.path.join(root, "Microsoft Visual Studio", "*", "*", "VC", "Auxiliary", "Build", "vcvars64.bat")), reverse=True)
+        if found:
+            return found[0]
     sys.exit("Visual Studio's C++ build tools were not found (https://visualstudio.microsoft.com/visual-cpp-build-tools/)")
 
 
@@ -126,8 +138,10 @@ def run(cmd, env):
     exe = shutil.which(cmd[0], path=env.get("PATH") or env.get("Path"))
     if not exe:
         sys.exit(f"{cmd[0]} not found on the MSVC PATH")
-    r = subprocess.run([exe, *cmd[1:]], cwd=ROOT, env=env, capture_output=True, text=True)
-    lines = [l for l in (r.stdout + r.stderr).splitlines()
+    # MSVC tools can emit text in the active Windows code page, not UTF-8. Decode lossily so an
+    # unrepresentable diagnostic doesn't break the reader thread and leave stdout as None.
+    r = subprocess.run([exe, *cmd[1:]], cwd=ROOT, env=env, capture_output=True, encoding="mbcs", errors="replace")
+    lines = [l for l in ((r.stdout or "") + (r.stderr or "")).splitlines()
              if l.strip() and not l.strip().endswith(".c")]  # cl echoes every file name
     if lines:
         print("\n".join(lines))
@@ -187,8 +201,8 @@ def runtime(env):
     sdks()
     obj_dir = f"build/runtime/{PROFILE}"
     flags = [*CFLAGS, f"/DRECOMP_FORZA_PROFILE={PROFILE_ID}"]
-    headers = glob.glob("runtime/*.h") + glob.glob("third_party/zlib/zlib-1.3.1/*.h")
-    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("third_party/zlib/zlib-1.3.1/*.c")), obj_dir, headers)
+    headers = glob.glob("runtime/*.h")
+    todo = stale(sorted(glob.glob("runtime/*.c")), obj_dir, headers)
     if todo:
         os.makedirs(obj_dir, exist_ok=True)
         run(["cl", *flags, "/Zi", f"/Fo{obj_dir}\\", f"/Fd{obj_dir}\\", *todo], env)
@@ -263,9 +277,8 @@ def zig_runtime():
         shutil.rmtree(old, ignore_errors=True)
     for d in ("build/zig/rt", "build/zig/stubs"):
         os.makedirs(d, exist_ok=True)
-    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("runtime/*.cpp")) +
-                 sorted(glob.glob("third_party/zlib/zlib-1.3.1/*.c")), "build/zig/rt",
-                 glob.glob("runtime/*.h") + glob.glob("third_party/zlib/zlib-1.3.1/*.h"), ".o")
+    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("runtime/*.cpp")), "build/zig/rt",
+                 glob.glob("runtime/*.h"), ".o")
     if todo:
         zig_compile(todo, "build/zig/rt", [])
     for lib in NGX_DEFAULTLIBS:  # empty: what NGX takes from them is in msvc_shim.c
