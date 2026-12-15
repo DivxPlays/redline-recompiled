@@ -21,34 +21,6 @@ MAX_JUMP_TABLE = 1024
 NORETURN_KERNEL = {95, 96, 49, 258}
 
 
-def profile_discovery_seeds(entry):
-    """Version-specific discovery exceptions live beside the other guest addresses."""
-    header = os.path.join(os.path.dirname(__file__), "..", "runtime", "forza_addresses.h")
-    selected = None
-    found = False
-    values = {}
-    for line in open(header):
-        line = line.strip()
-        if line.startswith("#if RECOMP_FORZA_PROFILE == FORZA_PROFILE_"):
-            found = line.endswith("USA")
-            values = {} if found else values
-        elif line.startswith("#elif RECOMP_FORZA_PROFILE == FORZA_PROFILE_"):
-            found = line.endswith("WORLD")
-            values = {} if found else values
-        elif found and line.startswith("#define FORZA_XBE_ENTRY "):
-            values["entry"] = int(line.rsplit(None, 1)[1].rstrip("uU"), 0)
-        elif found and line.startswith("#define FORZA_DISCOVERY_SEED_"):
-            _, name, value = line.split(None, 2)
-            values[name] = int(value.rstrip("uU"), 0)
-            if name == "FORZA_DISCOVERY_SEED_2" and values.get("entry") == entry:
-                selected = values.copy()
-        elif line.startswith("#else") and found:
-            found = False
-    if selected and selected.get("entry") == entry:
-        return [selected[k] for k in ("FORZA_DISCOVERY_SEED_1", "FORZA_DISCOVERY_SEED_2") if selected[k]]
-    return []
-
-
 class Discoverer:
     def __init__(self, img):
         self.img = img
@@ -228,9 +200,14 @@ class Discoverer:
         self.skipped_seeds = 0
         # jumped to as entry points, so seeded even inside covered code
         forced = self.crt_dispatch_seeds()
-        for seed in profile_discovery_seeds(self.img.info["entry"]):
-            if self.img.is_code(seed):
-                forced.add(seed)
+        # World XBE's global constructor/dispatch table contains an aligned callback at .rdata+0x4C4CA0
+        # (VA 0x207E00). It is misclassified as a jump-table entry despite the preceding int3 function padding.
+        # Keep this version-specific seed alongside the general discovery heuristics.
+        if self.img.info.get("entry") == 0x00268EB5 and self.img.is_code(0x00207E00):
+            forced.add(0x00207E00)
+        # Another World-only callback starts immediately after a 16-byte pointer table misread as code.
+        if self.img.info.get("entry") == 0x00268EB5 and self.img.is_code(0x00240DC0):
+            forced.add(0x00240DC0)
         # each phase can uncover code holding more immediates/pointers; iterate until stable
         seen = set()
         while True:
@@ -241,8 +218,8 @@ class Discoverer:
                 seen.add(v)
                 if v in self.functions:
                     continue
-                # a switch's jump table embedded in code: decoding it as a function can run on into the real function
-                # after it, which then never gets its own entry
+                # a switch's jump table embedded in code: decoding it as a function runs on into the real function
+                # after it, which then never gets its own entry (0x241420 swallowed the vtable method 0x241430)
                 # inside reached code it is normally a label, unless it follows int3/nop alignment padding or
                 # an instruction that never falls through (ret / ret n / jmp rel32 / jmp rel8): then another walk
                 # (a bogus one, or a tail jump) ran over a real function start
@@ -261,8 +238,7 @@ class Discoverer:
                         not ((after_ret or after_jmp or prologue) and v not in case_labels):
                     self.skipped_seeds += 1
                     continue
-                tag = "forced" if v in forced else "imm_ptr" if v in self.imm_ptrs else "data_ptr"
-                drain(collections.deque([(v, tag)]))
+                drain(collections.deque([(v, "imm_ptr" if v in self.imm_ptrs else "data_ptr")]))
         # pointer seeds that decode to garbage were just values that happened to look like code addresses
         return {va: f | {"source": self.functions[va]} for va, f in results.items()
                 if not (f["bad"] and self.functions[va] in ("data_ptr", "imm_ptr"))}
