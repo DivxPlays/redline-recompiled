@@ -644,8 +644,12 @@ def main():
     xbe, funcs_json, out_dir = args
     only = {int(v, 16) for v in opts["--only"].split(",")} if "--only" in opts else None
     profile = detect_profile(xbe)
-    hle_path = opts.get("--hle") or os.path.join(os.path.dirname(__file__), "..", "runtime", "profiles", profile,
-                                                  "hle.txt")
+    runtime_dir = os.path.join(os.path.dirname(__file__), "..", "runtime")
+    hle_path = opts.get("--hle") or os.path.join(runtime_dir, "profiles", profile, "hle.txt")
+    legacy_hle = os.path.normcase(os.path.abspath(hle_path)) == os.path.normcase(
+        os.path.abspath(os.path.join(runtime_dir, "hle.txt")))
+    if legacy_hle:
+        hle_path = os.path.join(runtime_dir, "profiles", profile, "hle.txt")
     if os.path.basename(os.path.dirname(hle_path)).lower() != profile:
         sys.exit(f"{xbe} is {profile}, but {hle_path} selects another HLE profile")
     print(f"detected {profile} Forza XBE; using {hle_path}")
