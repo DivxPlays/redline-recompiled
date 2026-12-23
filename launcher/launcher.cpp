@@ -115,13 +115,21 @@ static const char *const g_step_names[] = {"Getting the build tools", "Extractin
                                            "Checking the game's files", "Finding the game's code",
                                            "Translating it to C", "Compiling"};
 #define STEPS 6
-static int g_job; /* what is running (or ran last): 0 the build, 1 Make 4x textures */
+static int g_job; /* what is running: 0 build, 1 Make 4x textures, 2 custom music */
 static const char *const g_pack_step_names[] = {"Getting the texture tools", "Reading every texture on the disc",
                                                 "Upscaling them 4x"};
 static const int g_pack_weight[] = {2, 8, 90}; /* percent of the whole: the upscaling is nearly all of it */
 #define PACK_STEPS 3
+#define MUSIC_STEPS 2
+static const char *const g_music_step_names[] = {"Downloading FFmpeg", "Converting songs"};
 static volatile LONG g_sub_done, g_sub_total; /* the step's own progress ("progress: a/b" lines); total 0: none */
 static int g_pack_failed;                     /* the last Make 4x textures stopped (g_fail_line says why) */
+static int g_music_failed;                    /* FFmpeg could not be prepared for custom music */
+#define MUSIC_MAX 500
+static char g_music_selected[MUSIC_MAX][MAX_PATH];
+static int g_music_selected_count, g_music_current_count;
+static char g_music_status[256] = "Choose songs (MP3, WMA, WAV, FLAC, M4A, AAC, OGG, AIFF, OPUS, ALAC), then convert them for Forza.";
+static char g_music_output[MAX_PATH];
 
 /* ---------------- the build ---------------- */
 
@@ -922,6 +930,20 @@ static void play(void) {
     if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
 }
 
+static int has_ffmpeg(void) {
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA("build\\ffmpeg\\*", &fd);
+    if (h == INVALID_HANDLE_VALUE) return exists("build\\ffmpeg\\ffmpeg.exe");
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.') continue;
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "build\\ffmpeg\\%s\\bin\\ffmpeg.exe", fd.cFileName);
+        if (exists(path)) { FindClose(h); return 1; }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return exists("build\\ffmpeg\\ffmpeg.exe");
+}
+
 static void open_path(const char *rel_or_abs, int select_file) {
     char p[MAX_PATH * 2];
     if (rel_or_abs[1] == ':') snprintf(p, sizeof p, "%s", rel_or_abs);
@@ -978,9 +1000,11 @@ static const Setting g_settings[] = { /* every row of the game's Recomp Settings
     {"enhaudio", "Enhanced audio", "Clearer sound, reverb, fuller bass and wider stereo.", 1, 2, {1, 0}, {"On", "Off"}, 1},
     {"speakers", "Speakers", "Auto plays the game's 5.1 mix on 5.1 and 7.1 speakers.", 0, 2, {0, 1}, {"Auto", "Stereo"},
      1},
+    {"musicdir", "Custom music", "Choose songs for one playlist and convert them to Xbox WMA.", 0, 0, {0}, {"Configure..."}, 1},
 };
 static int g_tab; /* the settings tab shown */
 #define NSETTINGS (int)(sizeof g_settings / sizeof g_settings[0])
+
 
 /* the game's language number (as the Language setting) for Windows' display language; English if the game lacks it.
  * The same in the runtime (kernel.c) */
@@ -1033,7 +1057,9 @@ static ULONGLONG g_anim; /* GetTickCount64 at start, for the progress shimmer */
 /* clickable things: ids; the rectangles of this frame (DIPs) */
 enum {
     B_ISO = 1, B_FOLDER, B_BUILD, B_PLAY, B_SETTINGS, B_DETAILS, B_CANCEL, B_DONE, B_SAVES, B_LOGS, B_GAME, B_REBUILD,
-    B_CHANGE, B_UPDATE, B_CHANGELOG, B_TAB0, B_TAB1, B_MODS, B_PACK, B_PACK_GO, B_SET0 = 100 /* + setting: its value; + 50: its left arrow */
+    B_CHANGE, B_UPDATE, B_CHANGELOG, B_TAB0, B_TAB1, B_MODS, B_PACK, B_PACK_GO,
+    B_MUSIC_BACK, B_MUSIC_ADD, B_MUSIC_ADD_FOLDER, B_MUSIC_CLEAR, B_MUSIC_CONVERT,
+    B_SET0 = 100 /* + setting: its value; + 50: its left arrow */
 };
 typedef struct {
     int id;
@@ -1215,16 +1241,22 @@ static void settings_summary(char *out, size_t n) {
 static void draw_main(float w, float h, float x0, float top) {
     float cw = w - x0 * 2 > 620 ? 620 : w - x0 * 2;
     if (g_busy) {
-        int pack = g_job == 1, s = g_step, steps = pack ? PACK_STEPS : STEPS;
-        text(pack ? "Making the 4x textures\xE2\x80\xA6" : "Building\xE2\x80\xA6", g_f_head, D2D1::RectF(x0, top, x0 + 900, top + 64), C_TEXT);
+        int pack = g_job == 1, music = g_job == 2, s = g_step, steps = pack ? PACK_STEPS : (music ? MUSIC_STEPS : STEPS);
+        text(pack ? "Making the 4x textures\xE2\x80\xA6" : (music ? "Preparing custom music\xE2\x80\xA6" : "Building\xE2\x80\xA6"),
+             g_f_head, D2D1::RectF(x0, top, x0 + 900, top + 64), C_TEXT);
         text(pack ? "An hour or more on a fast graphics card. Cancel stops it; it picks up where it stopped next time."
-                  : "The first build takes about ten minutes; later ones only redo what changed.",
+                  : (music ? "FFmpeg is downloaded once when custom music needs it, then Forza starts." :
+                     "The first build takes about ten minutes; later ones only redo what changed."),
              g_f_sub, D2D1::RectF(x0, top + 66, x0 + 1000, top + 96), C_MUTED);
         D2D1_RECT_F card = D2D1::RectF(x0, top + 124, x0 + cw, top + 124 + 150);
         rounded(card, 14, rgb(0xFFFFFF, 0.045f), rgb(0xFFFFFF, 0.08f));
         char pct[16], what[256], detail[96];
         float frac; /* of the whole */
-        if (pack) { /* weighted, with the step's own progress */
+        if (music) {
+            frac = g_step ? 0.95f : (g_sub_total ? 0.9f * (float)g_sub_done / g_sub_total : 0.02f);
+            snprintf(pct, sizeof pct, "%d%%", (int)(frac * 100));
+        }
+        else if (pack) { /* weighted, with the step's own progress */
             float in = g_sub_total ? (float)g_sub_done / g_sub_total : 0;
             int before = 0;
             for (int i = 0; i < s; i++) before += g_pack_weight[i];
@@ -1232,7 +1264,8 @@ static void draw_main(float w, float h, float x0, float top) {
             snprintf(pct, sizeof pct, "%d%%", (int)(frac * 100));
         } else frac = (s + 0.5f) / STEPS, snprintf(pct, sizeof pct, "%d%%", s * 100 / STEPS);
         get_detail(detail, sizeof detail);
-        snprintf(what, sizeof what, "%s%s%s  (step %d of %d)", pack ? g_pack_step_names[s] : g_step_names[s],
+        const char *step_name = music ? g_music_step_names[s] : (pack ? g_pack_step_names[s] : g_step_names[s]);
+        snprintf(what, sizeof what, "%s%s%s  (step %d of %d)", step_name,
                  detail[0] ? ": " : "", detail, s + 1, steps);
         text(pct, g_f_pct, D2D1::RectF(card.left + 24, card.top + 16, card.left + 200, card.top + 66), C_TEXT);
         text(what, g_f_body, D2D1::RectF(card.left + 24, card.top + 68, card.right - 24, card.top + 92), C_MUTED);
@@ -1274,6 +1307,11 @@ static void draw_main(float w, float h, float x0, float top) {
                                  D2D1::RectF(x0 + 422, top + 132, x0 + 642, top + 196), 1);
         if (g_pack_failed) { /* why the last Make 4x textures stopped, over the game's path; the log under it */
             text(g_fail_line, g_f_small, D2D1::RectF(x0, top + 100, w - x0, top + 124), C_AMBER);
+            button(B_DETAILS, g_details ? "Hide details" : "Show details", D2D1::RectF(x0 + 658, top + 150, x0 + 778, top + 178), 2);
+        }
+        if (g_music_failed) {
+            text("FFmpeg could not be prepared. Check the log and try Play again.", g_f_small,
+                 D2D1::RectF(x0, top + 100, w - x0, top + 124), C_AMBER);
             button(B_DETAILS, g_details ? "Hide details" : "Show details", D2D1::RectF(x0 + 658, top + 150, x0 + 778, top + 178), 2);
         }
         char src[MAX_PATH + 32];
@@ -1365,13 +1403,271 @@ static void draw_settings(float w, float h, float x0, float top) {
         D2D1_RECT_F val = D2D1::RectF(card.right - 180, ry + 8, card.right - 20, ry + rowh - 8);
         int id = B_SET0 + i, hov = g_hover == id || g_hover == id + 50;
         rounded(val, 8, rgb(0xFFFFFF, hov ? 0.10f : 0.05f), rgb(0xFFFFFF, 0.10f));
-        text(g_settings[i].names[setting_index(i)], g_f_label, val, C_TEXT, 1, DWRITE_TEXT_ALIGNMENT_CENTER);
-        text("\xE2\x80\xB9", g_f_label, D2D1::RectF(val.left + 6, val.top, val.left + 26, val.bottom), C_MUTED, 1, DWRITE_TEXT_ALIGNMENT_CENTER);
-        text("\xE2\x80\xBA", g_f_label, D2D1::RectF(val.right - 26, val.top, val.right - 6, val.bottom), C_MUTED, 1, DWRITE_TEXT_ALIGNMENT_CENTER);
-        hit(id, val);
-        hit(id + 50, D2D1::RectF(val.left, val.top, val.left + 40, val.bottom)); /* the left arrow goes back: after val,
-                                                                                    since hit_test takes the last */
+        if (g_settings[i].n == 0) {
+            const char *label = !strcmp(g_settings[i].key, "musicdir") ? "Configure..." : "Browse...";
+            text(label, g_f_label, val, C_TEXT, 1, DWRITE_TEXT_ALIGNMENT_CENTER);
+            hit(id, val);
+        } else {
+            text(g_settings[i].names[setting_index(i)], g_f_label, val, C_TEXT, 1, DWRITE_TEXT_ALIGNMENT_CENTER);
+            text("\xE2\x80\xB9", g_f_label, D2D1::RectF(val.left + 6, val.top, val.left + 26, val.bottom), C_MUTED, 1, DWRITE_TEXT_ALIGNMENT_CENTER);
+            text("\xE2\x80\xBA", g_f_label, D2D1::RectF(val.right - 26, val.top, val.right - 6, val.bottom), C_MUTED, 1, DWRITE_TEXT_ALIGNMENT_CENTER);
+            hit(id, val);
+            hit(id + 50, D2D1::RectF(val.left, val.top, val.left + 40, val.bottom)); /* the left arrow goes back: after val,
+                                                                                        since hit_test takes the last */
+        }
     }
+}
+
+static int music_supported(const char *path) {
+    const char *dot = strrchr(path, '.');
+    return dot && (!_stricmp(dot, ".mp3") || !_stricmp(dot, ".wma") || !_stricmp(dot, ".wav") ||
+                   !_stricmp(dot, ".flac") || !_stricmp(dot, ".m4a") || !_stricmp(dot, ".aac") ||
+                   !_stricmp(dot, ".ogg") || !_stricmp(dot, ".aiff") || !_stricmp(dot, ".aif") ||
+                   !_stricmp(dot, ".opus") || !_stricmp(dot, ".alac"));
+}
+
+static void music_display_name(const char *name, char *out, size_t cap) {
+    WCHAR wide[MAX_PATH];
+    int n = MultiByteToWideChar(CP_ACP, 0, name, -1, wide, MAX_PATH);
+    if (!n || !WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, (int)cap, NULL, NULL))
+        snprintf(out, cap, "%s", name);
+}
+
+static void music_select_path(const char *path) {
+    if (!music_supported(path) || g_music_selected_count >= MUSIC_MAX) return;
+    for (int i = 0; i < g_music_selected_count; i++)
+        if (!_stricmp(path, g_music_selected[i])) return;
+    snprintf(g_music_selected[g_music_selected_count++], MAX_PATH, "%s", path);
+}
+
+static void music_load_saved(void) {
+    char folder[MAX_PATH], pattern[MAX_PATH];
+    g_music_selected_count = g_music_current_count = 0;
+    GetPrivateProfileStringA("recomp", "musicdir", "", folder, sizeof folder, g_rini);
+    if (!folder[0]) {
+        snprintf(g_music_status, sizeof g_music_status, "Choose songs (MP3, WMA, WAV, FLAC, M4A, AAC, OGG, AIFF, OPUS, ALAC), then convert them for Forza.");
+        return;
+    }
+    snprintf(pattern, sizeof pattern, "%s\\*", folder);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY || !music_supported(fd.cFileName)) continue;
+            char full[MAX_PATH];
+            snprintf(full, sizeof full, "%s\\%s", folder, fd.cFileName);
+            music_select_path(full);
+            g_music_current_count++;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (g_music_current_count)
+        snprintf(g_music_status, sizeof g_music_status,
+                 "%d songs are currently configured. Choose or replace songs, then convert to update the playlist.",
+                 g_music_current_count);
+    else snprintf(g_music_status, sizeof g_music_status, "Choose songs (MP3, WMA, WAV, FLAC, M4A, AAC, OGG, AIFF, OPUS, ALAC), then convert them for Forza.");
+}
+
+static void music_choose_files(void) {
+    char files[32768] = {0};
+    OPENFILENAMEA ofn = {sizeof ofn};
+    ofn.hwndOwner = g_wnd;
+    ofn.lpstrFilter = "Music files (*.mp3;*.wma;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.aiff;*.aif;*.opus;*.alac)\0*.mp3;*.wma;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.aiff;*.aif;*.opus;*.alac\0All files\0*.*\0";
+    ofn.lpstrFile = files;
+    ofn.nMaxFile = sizeof files;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_ALLOWMULTISELECT;
+    ofn.lpstrTitle = "Select songs for the Forza custom soundtrack";
+    if (!GetOpenFileNameA(&ofn)) return;
+    g_music_selected_count = 0;
+    char *name = files + strlen(files) + 1;
+    if (!*name) music_select_path(files);
+    else {
+        char folder[MAX_PATH];
+        snprintf(folder, sizeof folder, "%s", files);
+        while (*name && g_music_selected_count < MUSIC_MAX) {
+            char full[MAX_PATH];
+            snprintf(full, sizeof full, "%s\\%s", folder, name);
+            music_select_path(full);
+            name += strlen(name) + 1;
+        }
+    }
+    if (g_music_selected_count)
+        snprintf(g_music_status, sizeof g_music_status, "%d songs selected. Convert them together into one Forza playlist.",
+                 g_music_selected_count);
+    else snprintf(g_music_status, sizeof g_music_status, "No supported songs were selected.");
+    g_music_failed = 0;
+}
+
+static void music_collect_recursive(const char *folder) {
+    WIN32_FIND_DATAA fd;
+    char search[MAX_PATH];
+    snprintf(search, sizeof search, "%s\\*", folder);
+    HANDLE h = FindFirstFileA(search, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (strcmp(fd.cFileName, ".") && strcmp(fd.cFileName, "..")) {
+                char sub[MAX_PATH];
+                snprintf(sub, sizeof sub, "%s\\%s", folder, fd.cFileName);
+                music_collect_recursive(sub);
+            }
+            continue;
+        }
+        char full[MAX_PATH];
+        snprintf(full, sizeof full, "%s\\%s", folder, fd.cFileName);
+        music_select_path(full);
+    } while (FindNextFileA(h, &fd) && g_music_selected_count < MUSIC_MAX);
+    FindClose(h);
+}
+
+static void music_choose_folder(void) {
+    char folder[MAX_PATH] = {0};
+    BROWSEINFOA bi = {0};
+    bi.hwndOwner = g_wnd;
+    bi.lpszTitle = "Select a folder containing music files (searched recursively)";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST pidl = SHBrowseForFolderA(&bi);
+    if (!pidl) return;
+    if (!SHGetPathFromIDListA(pidl, folder)) return;
+    CoTaskMemFree(pidl);
+
+    g_music_selected_count = 0;
+    music_collect_recursive(folder);
+
+    if (g_music_selected_count)
+        snprintf(g_music_status, sizeof g_music_status, "%d songs found in folder (recursive). Convert them together into one Forza playlist.",
+                 g_music_selected_count);
+    else snprintf(g_music_status, sizeof g_music_status, "No supported songs found in that folder.");
+    g_music_failed = 0;
+}
+
+static int music_write_manifest(void) {
+    CreateDirectoryA("build", NULL);
+    FILE *f = fopen("build\\custom_music_selection.txt", "wb");
+    if (!f) return 0;
+    int ok = 1;
+    for (int i = 0; ok && i < g_music_selected_count; i++) {
+        WCHAR wide[MAX_PATH];
+        char utf8[MAX_PATH * 4];
+        int wc = MultiByteToWideChar(CP_ACP, 0, g_music_selected[i], -1, wide, MAX_PATH);
+        int n = wc ? WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, sizeof utf8, NULL, NULL) : 0;
+        ok = n && fwrite(utf8, 1, n - 1, f) == (size_t)n - 1 && fputc('\n', f) != EOF;
+    }
+    if (fclose(f) != 0) ok = 0;
+    return ok;
+}
+
+static DWORD WINAPI music_convert_thread(void *arg) {
+    (void)arg;
+    int ok = 0;
+    step(0);
+    if (!has_ffmpeg()) {
+        snprintf(g_music_status, sizeof g_music_status, "Downloading and verifying FFmpeg for this conversion...");
+        post_log("Downloading the LGPL FFmpeg build for custom music.\r\n");
+        InterlockedExchange(&g_sub_done, 0), InterlockedExchange(&g_sub_total, 0);
+        if (run(PYTHON " tools\\fetch_ffmpeg.py")) goto done;
+    }
+    step(1);
+    InterlockedExchange(&g_sub_done, 0), InterlockedExchange(&g_sub_total, 0);
+    snprintf(g_music_status, sizeof g_music_status, "Converting selected songs to separate Xbox WMA files...");
+    if (run(PYTHON " tools\\convert_music.py")) goto done;
+    if (!GetFullPathNameA("build\\custom_music", sizeof g_music_output, g_music_output, NULL))
+        snprintf(g_music_output, sizeof g_music_output, "%s\\build\\custom_music", g_root);
+    if (!WritePrivateProfileStringA("recomp", "musicdir", g_music_output, g_rini)) {
+        post_log("Converted songs, but could not save the playlist location in build\\recomp.ini.\r\n");
+        goto done;
+    }
+    g_music_current_count = g_music_selected_count;
+    snprintf(g_music_status, sizeof g_music_status, "Converted %d songs. Forza will show one playlist with skippable tracks.",
+             g_music_current_count);
+    ok = 1;
+done:
+    if (!ok && !g_cancel) {
+        g_music_failed = 1;
+        snprintf(g_music_status, sizeof g_music_status, "Conversion stopped. See the log, fix the issue, then try again.");
+        post_log("Custom music conversion failed. See the log above for details.\r\n");
+    } else if (g_cancel) snprintf(g_music_status, sizeof g_music_status, "Conversion cancelled.");
+    PostMessageA(g_wnd, WM_DONE, ok, 2);
+    return 0;
+}
+
+static void music_convert_start(void) {
+    if (!g_music_selected_count) {
+        snprintf(g_music_status, sizeof g_music_status, "Add at least one MP3 or WMA song first.");
+        return;
+    }
+    if (!music_write_manifest()) {
+        snprintf(g_music_status, sizeof g_music_status, "Could not save the selected song list.");
+        return;
+    }
+    if (InterlockedCompareExchange(&g_busy, 1, 0)) return;
+    g_cancel = 0, g_step = 0, g_job = 2, g_music_failed = 0, g_details = 0;
+    g_sub_done = g_sub_total = 0;
+    SetWindowTextA(g_log, "");
+    HANDLE thread = CreateThread(NULL, 0, music_convert_thread, NULL, 0, NULL);
+    if (thread) CloseHandle(thread);
+    else {
+        InterlockedExchange(&g_busy, 0);
+        g_music_failed = 1;
+        snprintf(g_music_status, sizeof g_music_status, "Could not start the conversion worker.");
+    }
+}
+
+static void draw_music(float w, float h, float x0) {
+    float cw = w - x0 * 2 > 760 ? 760 : w - x0 * 2, top = 96;
+    text("Custom music", g_f_head, D2D1::RectF(x0, top, x0 + 520, top + 64), C_TEXT);
+    button(B_MUSIC_BACK, "Back", D2D1::RectF(x0 + cw - 140, top + 12, x0 + cw, top + 56), 1, !g_busy);
+    text("Choose songs for one playlist (MP3, WMA, WAV, FLAC, M4A, AAC, OGG, AIFF, OPUS, ALAC). They stay separate for Skip; FFmpeg downloads here if needed.", g_f_sub,
+         D2D1::RectF(x0, top + 62, x0 + cw, top + 90), C_MUTED);
+    D2D1_RECT_F card = D2D1::RectF(x0, top + 104, x0 + cw, top + 416);
+    rounded(card, 14, rgb(0x0E0A0B, 0.92f), rgb(0xFFFFFF, 0.08f));
+    text(g_music_status, g_f_label, D2D1::RectF(card.left + 20, card.top + 12, card.right - 20, card.top + 42),
+         g_music_failed ? C_AMBER : C_TEXT);
+    char counts[96];
+    snprintf(counts, sizeof counts, "%d selected  \xC2\xB7  %d currently configured", g_music_selected_count,
+             g_music_current_count);
+    text(counts, g_f_small, D2D1::RectF(card.left + 20, card.top + 44, card.right - 20, card.top + 68), C_MUTED);
+    if (g_busy) {
+        float frac = g_step ? 0.5f + (g_sub_total ? 0.48f * (float)g_sub_done / g_sub_total : 0.02f)
+                            : (g_sub_total ? 0.48f * (float)g_sub_done / g_sub_total : 0.02f);
+        char pct[16], what[128], detail[96];
+        snprintf(pct, sizeof pct, "%d%%", (int)(frac * 100));
+        get_detail(detail, sizeof detail);
+        snprintf(what, sizeof what, "%s%s%s", g_music_step_names[g_step], detail[0] ? ": " : "", detail);
+        text(pct, g_f_pct, D2D1::RectF(card.left + 20, card.top + 82, card.left + 150, card.top + 132), C_TEXT);
+        text(what, g_f_body, D2D1::RectF(card.left + 160, card.top + 92, card.right - 20, card.top + 124), C_MUTED);
+        D2D1_RECT_F bar = D2D1::RectF(card.left + 20, card.top + 148, card.right - 20, card.top + 156);
+        rounded(bar, 3, rgb(0xFFFFFF, 0.08f), rgb(0, 0));
+        rounded(D2D1::RectF(bar.left, bar.top, bar.left + (bar.right - bar.left) * frac, bar.bottom), 3, rgb(C_RED), rgb(0, 0));
+        button(B_CANCEL, "Cancel", D2D1::RectF(card.right - 120, card.bottom - 42, card.right - 20, card.bottom - 14), 2);
+        button(B_DETAILS, g_details ? "Hide log" : "Show log", D2D1::RectF(card.left + 20, card.bottom - 42, card.left + 130, card.bottom - 14), 2);
+    } else {
+        int shown = g_music_selected_count < 5 ? g_music_selected_count : 5;
+        for (int i = 0; i < shown; i++) {
+            const char *name = strrchr(g_music_selected[i], '\\');
+            const char *forward = strrchr(g_music_selected[i], '/');
+            if (!name || (forward && forward > name)) name = forward;
+            char utf8[MAX_PATH * 4];
+            music_display_name(name ? name + 1 : g_music_selected[i], utf8, sizeof utf8);
+            text(utf8, g_f_small,
+                 D2D1::RectF(card.left + 24, card.top + 78 + i * 27, card.right - 24, card.top + 104 + i * 27), C_MUTED);
+        }
+        if (g_music_selected_count > shown) {
+            char more[64];
+            snprintf(more, sizeof more, "... and %d more", g_music_selected_count - shown);
+            text(more, g_f_small, D2D1::RectF(card.left + 24, card.top + 78 + shown * 27, card.right - 24,
+                 card.top + 104 + shown * 27), C_FAINT);
+        }
+        button(B_MUSIC_ADD, "Choose songs...", D2D1::RectF(card.left + 20, card.bottom - 54, card.left + 178, card.bottom - 18), 1);
+        button(B_MUSIC_ADD_FOLDER, "Choose folder...", D2D1::RectF(card.left + 188, card.bottom - 54, card.left + 346, card.bottom - 18), 1);
+        button(B_MUSIC_CLEAR, "Clear selection", D2D1::RectF(card.left + 356, card.bottom - 54, card.left + 504, card.bottom - 18), 2,
+               g_music_selected_count > 0);
+        button(B_MUSIC_CONVERT, "Convert selected songs", D2D1::RectF(card.right - 248, card.bottom - 54, card.right - 20,
+               card.bottom - 18), 0, g_music_selected_count > 0);
+        if (g_music_failed) button(B_DETAILS, g_details ? "Hide log" : "Show log",
+                                   D2D1::RectF(card.left + 20, card.bottom - 92, card.left + 130, card.bottom - 62), 2);
+    }
+    (void)h;
 }
 
 static const Hit *hit_of(int id); /* the gamepad's focus (below) */
@@ -1415,6 +1711,7 @@ static void draw(void) {
     }
     float top = h * 0.24f < 150 ? 150 : h * 0.24f;
     if (g_page == 1) draw_settings(w, h, x0, top);
+    else if (g_page == 4) draw_music(w, h, x0);
     else if (g_page == 2 && g_news) draw_news(w, h, x0);
     else if (g_page == 3 && !g_busy) draw_pack(w, h, x0, top);
     else draw_main(w, h, x0, top);
@@ -1449,8 +1746,10 @@ static void place_log(void) {
     RECT cr;
     GetClientRect(g_wnd, &cr);
     float s = g_dpi / 96, w = cr.right / s, h = cr.bottom / s, x0 = w > 1000 ? 72.0f : 40.0f;
-    float top = (h * 0.24f < 150 ? 150 : h * 0.24f) + (g_busy ? 124 + 150 + 16 : g_pack_failed && !g_failed ? 250 : 190);
-    int show = g_details && g_page == 0 && (g_busy || g_failed || g_pack_failed) && h - 64 - top > 60;
+    float top = g_page == 4 ? 96 + 416 + 12 :
+                (h * 0.24f < 150 ? 150 : h * 0.24f) + (g_busy ? 124 + 150 + 16 : (g_pack_failed || g_music_failed) && !g_failed ? 250 : 190);
+    int show = g_details && ((g_page == 0 && (g_busy || g_failed || g_pack_failed || g_music_failed)) ||
+                             (g_page == 4 && (g_busy || g_music_failed))) && h - 64 - top > 60;
     SetWindowPos(g_log, NULL, (int)(x0 * s), (int)(top * s), (int)((w - 2 * x0) * s), (int)((h - 64 - top) * s),
                  SWP_NOZORDER | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
 }
@@ -1477,6 +1776,14 @@ static void click(int id) {
     case B_DONE: g_page = 0; break;
     case B_PACK: g_page = 3; break;
     case B_PACK_GO: g_page = 0; start_pack(); break;
+    case B_MUSIC_BACK: g_page = 1; g_music_failed = 0; g_details = 0; break;
+    case B_MUSIC_ADD: music_choose_files(); break;
+    case B_MUSIC_ADD_FOLDER: music_choose_folder(); break;
+    case B_MUSIC_CLEAR:
+        g_music_selected_count = 0;
+        snprintf(g_music_status, sizeof g_music_status, "Selection cleared. The current playlist stays ready until the next successful conversion.");
+        break;
+    case B_MUSIC_CONVERT: music_convert_start(); break;
     case B_TAB0:
     case B_TAB1: g_tab = id - B_TAB0; break;
     case B_DETAILS: g_details ^= 1; break;
@@ -1515,7 +1822,25 @@ static void click(int id) {
     }
     default:
         if (id >= B_SET0 + 50) setting_cycle(id - B_SET0 - 50, -1);
-        else if (id >= B_SET0) setting_cycle(id - B_SET0, 1);
+        else if (id >= B_SET0) {
+            int idx = id - B_SET0;
+            if (!strcmp(g_settings[idx].key, "musicdir")) {
+                g_page = 4;
+                g_music_failed = 0, g_details = 0;
+                music_load_saved();
+            } else if (g_settings[idx].n == 0) {
+                char path[MAX_PATH] = {0};
+                BROWSEINFOA bi = {g_wnd};
+                bi.lpszTitle = "Select folder with MP3 or WMA tracks for Custom Soundtracks";
+                bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                LPITEMIDLIST pidl = SHBrowseForFolderA(&bi);
+                if (pidl && SHGetPathFromIDListA(pidl, path))
+                    WritePrivateProfileStringA("recomp", g_settings[idx].key, path, g_rini);
+                if (pidl) CoTaskMemFree(pidl);
+            } else {
+                setting_cycle(idx, 1);
+            }
+        }
     }
     place_log();
     InvalidateRect(g_wnd, NULL, FALSE);
@@ -1575,7 +1900,8 @@ static void pad_nav(int dx, int dy) {
     int shown = g_pad_mode && hit_of(g_focus);
     g_pad_mode = 1;
     if (!shown) focus_default(); /* the first press shows where the ring is */
-    else if (dx && g_page == 1 && g_focus >= B_SET0 && g_focus < B_SET0 + 50) setting_cycle(g_focus - B_SET0, dx);
+    else if (dx && g_page == 1 && g_focus >= B_SET0 && g_focus < B_SET0 + NSETTINGS &&
+             g_settings[g_focus - B_SET0].n > 0) setting_cycle(g_focus - B_SET0, dx);
     else focus_move(dx, dy);
     InvalidateRect(g_wnd, NULL, FALSE);
 }
@@ -1594,7 +1920,9 @@ static void pad_tab(void) { /* LB / RB, Tab: the other settings tab, the ring on
 }
 static void pad_back(void) { /* never Cancel: a build stops only on purpose */
     g_pad_mode = 1;
-    if (g_page) g_page = 0;
+    if (g_page == 4) {
+        if (!g_busy) g_page = 1, g_music_failed = 0, g_details = 0;
+    } else if (g_page) g_page = 0;
     else if (g_details && !g_busy) g_details = 0, place_log();
     InvalidateRect(g_wnd, NULL, FALSE);
 }
@@ -1737,11 +2065,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_STEP:
     case WM_UPDATE: InvalidateRect(h, NULL, FALSE); return 0;
-    case WM_DONE: /* lParam 1: Make 4x textures, which stays on the Ready page either way */
+    case WM_DONE: /* lParam 1: texture pack, 2: custom music conversion */
         InterlockedExchange(&g_busy, 0);
-        if (lp) g_pack_failed = !wp && !g_cancel, g_details = g_pack_failed;
+        if (lp == 2) g_music_failed = !wp && !g_cancel, g_details = g_music_failed;
+        else if (lp == 1) g_pack_failed = !wp && !g_cancel, g_details = g_pack_failed;
         else g_failed = !wp && !g_cancel;
-        if (g_failed) g_details = 1;
+        if (lp != 2 && g_failed) g_details = 1;
         if (wp) FlashWindow(h, TRUE);
         place_log();
         InvalidateRect(h, NULL, FALSE);
@@ -1752,8 +2081,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetBkColor((HDC)wp, RGB(0x10, 0x0C, 0x0D));
         return (LRESULT)g_log_brush;
     case WM_CLOSE:
-        if (g_busy && MessageBoxA(h, g_job ? "The 4x textures are being made (it picks up where it stopped next time). Close anyway?"
-                                           : "A build is running. Close anyway?", RECOMP_NAME, MB_YESNO | MB_ICONQUESTION) != IDYES)
+        if (g_busy && MessageBoxA(h, g_job == 1 ? "The 4x textures are being made (it picks up where it stopped next time). Close anyway?"
+                                                : (g_job == 2 ? "Custom music is being converted. Close anyway?"
+                                                               : "A build is running. Close anyway?"),
+                                  RECOMP_NAME, MB_YESNO | MB_ICONQUESTION) != IDYES)
             return 0;
         cancel_build();
         break;

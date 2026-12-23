@@ -89,6 +89,7 @@ int cfg_video_lines(void);  /* main.c: VIDEOMODE 480 (default), 720 or 1080: the
 int cfg_saved(const char *key, int def);  /* main.c: recomp.ini [recomp] as saved, for the settings menu */
 void cfg_save(const char *key, int value);
 int cfg_get(const char *env, const char *key, int def); /* main.c: environment variable env, else as saved */
+void cfg_str(const char *key, char *out, int cap);
 #define DEF_RENDERSCALE 2  /* recomp.ini defaults the renderer and the settings menu share */
 #define DEF_ANISOTROPY 8
 #define DEF_FSR 1
