@@ -36,12 +36,20 @@ typedef struct {
     int unbuffered;   /* opened with FILE_NO_INTERMEDIATE_BUFFERING: whole-sector writes */
     int has_eof;      /* end of file as the title last set it (or found at open) ... */
     int64_t eof;      /* ... see rw() */
+    uint8_t *mem_buf; /* delta-patched file data in memory (NULL => read from disk handle h) */
+    int64_t mem_size; /* size of patched data in mem_buf */
+    int64_t mem_pos;  /* current read position for non-positioned reads into mem_buf */
     char guest[GPATH], host[MAX_PATH];
 } HFile;
 static HFile g_files[MAX_FILES];
 static struct {
     char link[64], target[GPATH];
 } g_links[MAX_LINKS] = {{"\\??\\D:", "\\Device\\CdRom0"}};
+
+/* Delta-Patch forward declarations (definiert weiter unten, nach Nt-Funktionen) */
+static int mod_delta_bkg_paths(const char *rel, char paths[][MAX_PATH], int max);
+static int mod_bkg_paths(const char *rel, char paths[][MAX_PATH], int max);
+static int apply_delta_patch_to_buf(uint8_t *buf, int64_t fsize, const char *bkg_path);
 
 /* ---------------- paths ---------------- */
 
@@ -81,7 +89,7 @@ static int is_partition_root(const char *guest) {
 /* ---------------- mods ----------------
  * <game dir>\..\mods\<mod>\ holds files at the disc's own paths (media\cars\...), each taking the place of the disc's
  * file. Every folder in mods is a mod, on unless recomp.ini mod_<name> = 0 (Recomp Settings > MODS); by name, the
- * first mod that has a file wins. Read once at startup, so a change takes effect at the next start. */
+ * later mods win. Read once at startup, so a change takes effect at the next start. */
 #define MAX_MODS 24
 static char g_mod_name[MAX_MODS][64];
 static int g_nmods = -1;
@@ -91,6 +99,19 @@ typedef struct {
 } ModFile;
 static ModFile *g_modfiles;
 static int g_nmodfiles;
+typedef struct { char *rel, *path; } MergedArchive;
+static MergedArchive *g_merged;
+static int g_nmerged;
+
+static int archive_merge_failed(const char *rel) {
+    while (*rel == '\\' || *rel == '/') rel++;
+    for (int i = 0; i < g_nmerged; i++) {
+        const char *key = g_merged[i].rel;
+        while (*key == '\\' || *key == '/') key++;
+        if (!g_merged[i].path && !_stricmp(key, rel)) return 1;
+    }
+    return 0;
+}
 
 static void mod_walk(const char *dir, const char *rel, int mod, int *cap) {
     char pat[MAX_PATH];
@@ -105,6 +126,10 @@ static void mod_walk(const char *dir, const char *rel, int mod, int *cap) {
         snprintf(subrel, sizeof subrel, "%s\\%s", rel, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) mod_walk(sub, subrel, mod, cap);
         else {
+            size_t flen = strlen(fd.cFileName);
+            if (flen >= 4 && !_stricmp(fd.cFileName + flen - 4, ".bkg") &&
+                (flen < 8 || _strnicmp(fd.cFileName + flen - 8, ".ca2.bkg", 8))) continue;
+            if (!rel[0] && !_stricmp(fd.cFileName, "README.md")) continue;
             if (g_nmodfiles == *cap) g_modfiles = realloc(g_modfiles, (*cap = *cap ? *cap * 2 : 256) * sizeof *g_modfiles);
             g_modfiles[g_nmodfiles++] = (ModFile){_strdup(subrel), _strdup(sub), mod};
         }
@@ -115,7 +140,7 @@ static void mod_walk(const char *dir, const char *rel, int mod, int *cap) {
 static int modfile_cmp(const void *a, const void *b) {
     const ModFile *x = a, *y = b;
     int c = _stricmp(x->rel, y->rel);
-    return c ? c : x->mod - y->mod;
+    return c ? c : y->mod - x->mod;
 }
 static int name_cmp(const void *a, const void *b) { return _stricmp(a, b); }
 
@@ -144,6 +169,24 @@ static void mods_init(void) {
     while (FindNextFileA(h, &fd));
     FindClose(h);
     qsort(g_mod_name, g_nmods, sizeof g_mod_name[0], name_cmp);
+    /* Saved slots come first. New or renamed mods follow alphabetically. */
+    char ordered[MAX_MODS][64], requested[64];
+    int used[MAX_MODS] = {0}, nordered = 0;
+    for (int slot = 0; slot < MAX_MODS; slot++) {
+        char key[40];
+        snprintf(key, sizeof key, "mod_order_%02d", slot);
+        cfg_str(key, requested, sizeof requested);
+        if (!requested[0]) continue;
+        for (int i = 0; i < g_nmods; i++)
+            if (!used[i] && !_stricmp(requested, g_mod_name[i])) {
+                strcpy(ordered[nordered++], g_mod_name[i]);
+                used[i] = 1;
+                break;
+            }
+    }
+    for (int i = 0; i < g_nmods; i++)
+        if (!used[i]) strcpy(ordered[nordered++], g_mod_name[i]);
+    memcpy(g_mod_name, ordered, (size_t)nordered * sizeof ordered[0]);
     int cap = 0;
     for (int i = 0; i < g_nmods; i++) {
         int on = cfg_saved(mod_key(i), 1);
@@ -154,10 +197,108 @@ static void mods_init(void) {
         mod_walk(sub, "", i, &cap);
     }
     qsort(g_modfiles, g_nmodfiles, sizeof *g_modfiles, modfile_cmp);
-    int n = 0; /* one per path: the first mod's */
+    int n = 0; /* one per path: the last mod's */
     for (int i = 0; i < g_nmodfiles; i++)
         if (!n || _stricmp(g_modfiles[n - 1].rel, g_modfiles[i].rel)) g_modfiles[n++] = g_modfiles[i];
     g_nmodfiles = n;
+}
+
+/* Build overlapping CA2 replacements once, before the game opens its archives.
+ * The last changed member in the saved order wins. */
+extern int materialize_ca2(const char *base_path, const char *manifest, const char *output);
+extern int merge_ca2(const char *base_path, const char **mod_paths, int nmods, const char *output);
+
+/* Remove only cache files belonging to finished game processes. */
+static void clean_modcache(const char *dir) {
+    char pattern[MAX_PATH];
+    if (snprintf(pattern, sizeof pattern, "%s\\merged_*", dir) >= MAX_PATH) return;
+    WIN32_FIND_DATAA fd;
+    HANDLE find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const char *p = fd.cFileName + strlen("merged_");
+        char *end;
+        unsigned long pid = strtoul(p, &end, 10);
+        if (!pid || end == p || *end != '_') continue;
+        p = end + 1;
+        strtoul(p, &end, 10);
+        if (end == p || (strcmp(end, ".ca2") && strcmp(end, ".ca2.bkg") &&
+            strcmp(end, ".ca2.tmp") && strcmp(end, ".ca2.bkg.tmp"))) continue;
+        HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        int finished = process ? WaitForSingleObject(process, 0) == WAIT_OBJECT_0 :
+                                 GetLastError() == ERROR_INVALID_PARAMETER;
+        if (process) CloseHandle(process);
+        if (!finished) continue;
+        char path[MAX_PATH];
+        if (snprintf(path, sizeof path, "%s\\%s", dir, fd.cFileName) < MAX_PATH) DeleteFileA(path);
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+}
+
+static void mods_merge_archives(void) {
+    static int done;
+    if (done++) return;
+    mods_init();
+    if (!g_nmods) return;
+    char exe[MAX_PATH], cache[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    char *slash = n && n < MAX_PATH ? strrchr(exe, '\\') : NULL;
+    if (!slash) return;
+    *slash = 0;
+    if (snprintf(cache, sizeof cache, "%s\\modcache", exe) >= MAX_PATH) return;
+    if (!CreateDirectoryA(cache, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        fprintf(stderr, "[mods] Cannot create archive cache (error %lu)\n", GetLastError());
+        return;
+    }
+    clean_modcache(cache);
+    g_merged = calloc((size_t)g_nmodfiles, sizeof *g_merged);
+    if (!g_merged) return;
+    char previous[GPATH] = "";
+    for (int i = 0; i < g_nmodfiles; i++) {
+        char rel[GPATH];
+        if (snprintf(rel, sizeof rel, "%s", g_modfiles[i].rel) >= GPATH) continue;
+        size_t len = strlen(rel);
+        if (len >= 8 && !_stricmp(rel + len - 8, ".ca2.bkg")) rel[len -= 4] = 0;
+        if (len < 4 || _stricmp(rel + len - 4, ".ca2") || !_stricmp(previous, rel)) continue;
+        snprintf(previous, sizeof previous, "%s", rel);
+        char paths[MAX_MODS][MAX_PATH];
+        const char *ptrs[MAX_MODS];
+        int count = 0;
+        for (int m = 0; m < g_nmods; m++) {
+            if (!mods_on(m)) continue;
+            int k = snprintf(paths[count], MAX_PATH, "%s\\..\\mods\\%s%s",
+                             guest_path_root(), g_mod_name[m], rel);
+            if (k <= 0 || k >= MAX_PATH - 4) continue;
+            DWORD attr = GetFileAttributesA(paths[count]);
+            if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                strcat(paths[count], ".bkg");
+                attr = GetFileAttributesA(paths[count]);
+            }
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                ptrs[count] = paths[count];
+                count++;
+            }
+        }
+        size_t path_len = count ? strlen(ptrs[0]) : 0;
+        int single_delta = count == 1 && path_len >= 4 && !_stricmp(ptrs[0] + path_len - 4, ".bkg");
+        if (count < 2 && !single_delta) continue;
+        char base[MAX_PATH], output[MAX_PATH];
+        if (snprintf(base, sizeof base, "%s%s", guest_path_root(), rel) >= MAX_PATH ||
+            snprintf(output, sizeof output, "%s\\merged_%lu_%d.ca2", cache, GetCurrentProcessId(), i) >= MAX_PATH) continue;
+        fprintf(stderr, "[mods] Merging %s from %d archives\n", rel, count);
+        if (single_delta ? materialize_ca2(base, ptrs[0], output) : merge_ca2(base, ptrs, count, output)) {
+            MergedArchive *m = &g_merged[g_nmerged++];
+            m->rel = _strdup(rel);
+            m->path = _strdup(output);
+            fprintf(stderr, "[mods] Merged archive: %s\n", output);
+        } else {
+            MergedArchive *m = &g_merged[g_nmerged++];
+            m->rel = _strdup(rel);
+            m->path = NULL;
+            fprintf(stderr, "[mods] Cannot merge %s; using the original archive\n", rel);
+        }
+    }
 }
 
 int mods_count(void) { return mods_init(), g_nmods; }
@@ -178,6 +319,8 @@ static const char *mod_file(const char *rest) {
         else if (n == 0 || key[n - 1] != '\\') key[n++] = '\\';
     while (n > 1 && key[n - 1] == '\\') n--;
     key[n] = 0;
+    for (int i = 0; i < g_nmerged; i++)
+        if (!_stricmp(g_merged[i].rel, key)) return g_merged[i].path;
     ModFile k = {key, NULL, 0};
     int lo = 0, hi = g_nmodfiles - 1;
     while (lo <= hi) {
@@ -312,27 +455,57 @@ static uint32_t open_file(X86Ctx *c, uint32_t out_handle, uint32_t access, uint3
     }
 
     HANDLE h = INVALID_HANDLE_VALUE;
+    int delta_patched = 0;
+    uint8_t *delta_buf = NULL;
+    int64_t delta_size = 0;
     if (!is_dir) {
-        static const DWORD dispositions[] = {CREATE_ALWAYS, OPEN_EXISTING, CREATE_NEW, OPEN_ALWAYS,
-                                             TRUNCATE_EXISTING, CREATE_ALWAYS};
-        DWORD disp = disposition < 6 ? dispositions[disposition] : OPEN_EXISTING;
-        int writable = (access & (0x40000000u /* GENERIC_WRITE */ | 0x2 /* FILE_WRITE_DATA */ | 0x4 | 0x10000000u)) != 0;
-        if (dev == 1) writable = 0; /* never write into the extracted disc */
-        gil_release();
-        h = CreateFileA(host, GENERIC_READ | (writable ? GENERIC_WRITE : 0),
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disp, FILE_ATTRIBUTE_NORMAL, NULL);
-        DWORD err = GetLastError();
-        gil_acquire();
-        QueryPerformanceCounter(&q1), QueryPerformanceFrequency(&qf);
-        double ms = (q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart;
-        if (ms > 20) fprintf(stderr, "[file] opening %s took %.0f ms\n", guest, ms);
-        if (h == INVALID_HANDLE_VALUE) {
-            uint32_t st = status_from_win32(err);
-            iosb(iosb_va, st, exists ? 1 : 5);
-            if (flog())
-                fprintf(stderr, "[file] open %s -> %08X (disposition %u, options %08X, access %08X)\n", guest, st,
-                        disposition, options, access);
-            return st;
+        if (dev == 1 && disposition == 1 && starts_with_i(guest, "\\Device\\CdRom0")) {
+            const char *device_rel = guest + strlen("\\Device\\CdRom0");
+            if (!mod_file(device_rel) && *device_rel == '\\') {
+                char bkg_paths[MAX_MODS][MAX_PATH];
+                int nbkg = mod_delta_bkg_paths(device_rel + 1, bkg_paths, MAX_MODS);
+                if (nbkg > 0) {
+                    FILE *fp = fopen(host, "rb");
+                    if (fp) {
+                        fseek(fp, 0, SEEK_END);
+                        long fsize = ftell(fp);
+                        fseek(fp, 0, SEEK_SET);
+                        if (fsize > 0) delta_buf = malloc((size_t)fsize);
+                        if (delta_buf && fread(delta_buf, 1, (size_t)fsize, fp) == (size_t)fsize) {
+                            for (int j = 0; j < nbkg; j++)
+                                if (apply_delta_patch_to_buf(delta_buf, fsize, bkg_paths[j]))
+                                    delta_patched = 1;
+                            delta_size = fsize;
+                        }
+                        fclose(fp);
+                        if (!delta_patched) { free(delta_buf); delta_buf = NULL; }
+                    }
+                }
+            }
+        }
+
+        if (!delta_patched) {
+            static const DWORD dispositions[] = {CREATE_ALWAYS, OPEN_EXISTING, CREATE_NEW, OPEN_ALWAYS,
+                                                 TRUNCATE_EXISTING, CREATE_ALWAYS};
+            DWORD disp = disposition < 6 ? dispositions[disposition] : OPEN_EXISTING;
+            int writable = (access & (0x40000000u /* GENERIC_WRITE */ | 0x2 /* FILE_WRITE_DATA */ | 0x4 | 0x10000000u)) != 0;
+            if (dev == 1) writable = 0; /* never write into the extracted disc */
+            gil_release();
+            h = CreateFileA(host, GENERIC_READ | (writable ? GENERIC_WRITE : 0),
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+            DWORD err = GetLastError();
+            gil_acquire();
+            QueryPerformanceCounter(&q1), QueryPerformanceFrequency(&qf);
+            double ms = (q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart;
+            if (ms > 20) fprintf(stderr, "[file] opening %s took %.0f ms\n", guest, ms);
+            if (h == INVALID_HANDLE_VALUE) {
+                uint32_t st = status_from_win32(err);
+                iosb(iosb_va, st, exists ? 1 : 5);
+                if (flog())
+                    fprintf(stderr, "[file] open %s -> %08X (disposition %u, options %08X, access %08X)\n", guest, st,
+                            disposition, options, access);
+                return st;
+            }
         }
         if (!exists) info = 2;
         else if (disposition == 4 || disposition == 5) info = 3; /* FILE_OVERWRITTEN */
@@ -373,9 +546,16 @@ static uint32_t open_file(X86Ctx *c, uint32_t out_handle, uint32_t access, uint3
     M32(fs_ctx + 0x1C) = i + 1;
     M32(obj + 8) = fs_ctx;
     g_files[i] = (HFile){obj, h, INVALID_HANDLE_VALUE, is_dir};
-    LARGE_INTEGER size;
-    if ((options & 8) && !is_dir && GetFileSizeEx(h, &size)) /* FILE_NO_INTERMEDIATE_BUFFERING */
-        g_files[i].unbuffered = 1, g_files[i].has_eof = 1, g_files[i].eof = size.QuadPart;
+    if (delta_patched) {
+        g_files[i].mem_buf = delta_buf;
+        g_files[i].mem_size = delta_size;
+        g_files[i].mem_pos = 0;
+        fprintf(stderr, "[file] delta-patch %s -> %lld bytes\n", guest, (long long)delta_size);
+    } else {
+        LARGE_INTEGER size;
+        if ((options & 8) && !is_dir && GetFileSizeEx(h, &size)) /* FILE_NO_INTERMEDIATE_BUFFERING */
+            g_files[i].unbuffered = 1, g_files[i].has_eof = 1, g_files[i].eof = size.QuadPart;
+    }
     snprintf(g_files[i].guest, GPATH, "%s", guest);
     snprintf(g_files[i].host, MAX_PATH, "%s", host);
     M32(out_handle) = obj;
@@ -399,6 +579,7 @@ int file_close(uint32_t handle) {
     if (!f) return 0;
     if (f->h != INVALID_HANDLE_VALUE) CloseHandle(f->h);
     if (f->find != INVALID_HANDLE_VALUE) FindClose(f->find);
+    free(f->mem_buf); /* delta-patch buffer freigeben, falls allokiert */
     memset(f, 0, sizeof *f);
     M8(handle) = 0;
     return 1;
@@ -433,10 +614,23 @@ static void empty_dir(const char *dir) {
 static uint32_t rw(X86Ctx *c, const uint32_t *a, int write) {
     /* (FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, *ByteOffset) */
     HFile *f = file_of(a[0]);
-    if (!f || f->h == INVALID_HANDLE_VALUE) return STATUS_INVALID_HANDLE; /* dirs only via a raw image */
+    if (!f || (!f->mem_buf && f->h == INVALID_HANDLE_VALUE)) return STATUS_INVALID_HANDLE; /* dirs only via a raw image */
     DWORD done = 0;
-    BOOL ok;
-    if (!write && a[7]) { /* a read at an offset leaves the guest lock while the disk works (a hard drive stalled
+    BOOL ok = TRUE;
+    if (f->mem_buf && !write) {
+        /* Lesen aus delta-patched-Memory-Buffer */
+        uint64_t at;
+        if (a[7]) at = M64(a[7]);
+        else { at = (uint64_t)f->mem_pos; }
+        if (at >= (uint64_t)f->mem_size) { done = 0; ok = FALSE; } /* EOF */
+        else {
+            uint64_t avail = (uint64_t)f->mem_size - at;
+            uint64_t copy = (uint64_t)a[6] < avail ? (uint64_t)a[6] : avail;
+            memcpy(g_mem + a[5], f->mem_buf + (size_t)at, (size_t)copy);
+            done = (DWORD)copy;
+            if (!a[7]) f->mem_pos += (int64_t)copy;
+        }
+    } else if (!write && a[7]) { /* a read at an offset leaves the guest lock while the disk works (a hard drive stalled
                            * every thread); positioned, so another thread's use of the handle cannot move it */
         uint64_t at = M64(a[7]);
         OVERLAPPED o = {.Offset = (DWORD)at, .OffsetHigh = (DWORD)(at >> 32)};
@@ -539,7 +733,10 @@ static uint32_t k_NtQueryInformationFile(X86Ctx *c, const uint32_t *a) {
         break;
     case 14: { /* FilePositionInformation */
         LARGE_INTEGER zero = {0}, pos = {0};
-        if (!f->is_dir) SetFilePointerEx(f->h, zero, &pos, FILE_CURRENT);
+        if (!f->is_dir) {
+            if (f->mem_buf) pos.QuadPart = f->mem_pos;
+            else SetFilePointerEx(f->h, zero, &pos, FILE_CURRENT);
+        }
         M64(out) = (uint64_t)pos.QuadPart; len = 8;
         break;
     }
@@ -576,12 +773,14 @@ static uint32_t k_NtSetInformationFile(X86Ctx *c, const uint32_t *a) {
     }
     case 14: /* FilePositionInformation */
         v.QuadPart = (LONGLONG)M64(a[2]);
-        SetFilePointerEx(f->h, v, NULL, FILE_BEGIN);
+        if (f->mem_buf) f->mem_pos = v.QuadPart;
+        else SetFilePointerEx(f->h, v, NULL, FILE_BEGIN);
         break;
     case 19:   /* FileAllocationInformation: reserves space; only shrinks the file if it is smaller than it */
     case 20: { /* FileEndOfFileInformation */
         LARGE_INTEGER zero = {0}, pos, size;
         v.QuadPart = (LONGLONG)M64(a[2]);
+        if (f->mem_buf) break; /* delta-patched: read-only, nothing to resize */
         if (a[4] == 19 && (!GetFileSizeEx(f->h, &size) || v.QuadPart >= size.QuadPart)) break;
         if (a[4] == 20) f->has_eof = 1, f->eof = v.QuadPart;
         SetFilePointerEx(f->h, zero, &pos, FILE_CURRENT);
@@ -827,6 +1026,269 @@ static uint32_t k_NtQuerySymbolicLinkObject(X86Ctx *c, const uint32_t *a) {
     M16(a[1]) = len;
     if (a[2]) M32(a[2]) = len;
     return STATUS_SUCCESS;
+}
+
+/* Alle .bkg-Sidecar-Pfade für Delta-Patch über alle aktiven Mods.
+ * Gibt die Anzahl der gefundenen Pfade zurück (max. max).
+ * Spätere Mods überschreiben frühere beim Chunk-Merge. */
+static int mod_delta_bkg_paths(const char *rel, char paths[][MAX_PATH], int max) {
+    if (archive_merge_failed(rel)) return 0;
+    char mods_dir[MAX_PATH];
+    snprintf(mods_dir, sizeof mods_dir, "%s\\..\\mods", guest_path_root());
+    const char *rel2 = rel;
+    if (rel2[0] && rel2[1] == ':' && rel2[2] == '\\') rel2 += 3;
+    int n = 0;
+    for (int i = 0; i < g_nmods && n < max; i++) {
+        if (!mods_on(i)) continue;
+        char p[MAX_PATH];
+        snprintf(p, sizeof p, "%s\\%s\\%s", mods_dir, g_mod_name[i], rel2);
+        size_t len = strlen(p);
+        if (len + 5 > MAX_PATH) continue;
+        memcpy(p + len, ".bkg", 5);
+        if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) {
+            snprintf(paths[n], MAX_PATH, "%s", p);
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Lese .bkg-Manifest und wende Chunk-Ersatzdaten auf einen bereits im
+ * Speicher liegenden Buffer an. Gibt 1 bei Erfolg, 0 bei Fehler. */
+static int apply_delta_patch_to_buf(uint8_t *buf, int64_t fsize, const char *bkg_path) {
+    uint8_t *bkg = NULL;
+    long bsize = 0;
+    {
+        FILE *bf = fopen(bkg_path, "rb");
+        if (!bf) return 0;
+        fseek(bf, 0, SEEK_END);
+        bsize = ftell(bf);
+        fseek(bf, 0, SEEK_SET);
+        bkg = malloc((size_t)bsize);
+        if (!bkg) { fclose(bf); return 0; }
+        if (fread(bkg, 1, (size_t)bsize, bf) != (size_t)bsize) { free(bkg); fclose(bf); return 0; }
+        fclose(bf);
+    }
+    if (bsize < 12 || memcmp(bkg, "BKG1", 4) != 0) { free(bkg); return 0; }
+    uint32_t bcn = *(uint32_t *)(bkg + 4);
+    if (bcn > 4096 || bsize < 12 + (size_t)bcn * 28) { free(bkg); return 0; }
+
+    int any_patched = 0;
+    for (uint32_t i = 0; i < bcn; i++) {
+        uint32_t off = *(uint32_t *)(bkg + 12 + i * 28);
+        uint32_t clen = *(uint32_t *)(bkg + 16 + i * 28);
+        size_t blen = strlen(bkg_path);
+        char cpath[MAX_PATH];
+        if (blen > 4 && _stricmp(bkg_path + blen - 4, ".bkg") == 0) {
+            snprintf(cpath, sizeof cpath, "%.*s.%04u", (int)(blen - 4), bkg_path, i);
+        } else {
+            snprintf(cpath, sizeof cpath, "%s.%04u", bkg_path, i);
+        }
+        FILE *cf = fopen(cpath, "rb");
+        if (!cf) { free(bkg); return 0; }
+        fseek(cf, 0, SEEK_END);
+        long csize = ftell(cf);
+        fseek(cf, 0, SEEK_SET);
+        if (csize <= 0 || (size_t)csize != clen) { fclose(cf); free(bkg); return 0; }
+        if (off > (uint64_t)fsize || clen > (uint64_t)fsize - off) { fclose(cf); free(bkg); return 0; }
+        if (fread(buf + off, 1, (size_t)clen, cf) != (size_t)clen) { fclose(cf); free(bkg); return 0; }
+        fclose(cf);
+        any_patched = 1;
+    }
+    free(bkg);
+    return any_patched;
+}
+
+/* Alle .bkg-Sidecar-Pfade für einen Gast-Relativpfad über alle aktiven Mods.
+ * Gibt die Anzahl der gefundenen Pfade zurück (max. max). Die Pfade sind in
+ * Mod-Reihenfolge (mods_init: name-sortiert) aufgelistet; spätere Mods
+ * überschreiben frühere beim Chunk-Merge. */
+static int mod_bkg_paths(const char *rel, char paths[][MAX_PATH], int max) {
+    if (archive_merge_failed(rel)) return 0;
+    char mods_dir[MAX_PATH];
+    snprintf(mods_dir, sizeof mods_dir, "%s\\..\\mods", guest_path_root());
+    int n = 0;
+    for (int i = 0; i < g_nmods && n < max; i++) {
+        if (!mods_on(i)) continue;
+        char p[MAX_PATH];
+        snprintf(p, sizeof p, "%s\\%s\\%s", mods_dir, g_mod_name[i], rel);
+        char bkg[MAX_PATH];
+        snprintf(bkg, sizeof bkg, "%s.bkg", p);
+        if (GetFileAttributesA(bkg) != INVALID_FILE_ATTRIBUTES) {
+            snprintf(paths[n], MAX_PATH, "%s", bkg);
+            n++;
+        }
+    }
+    return n;
+}
+
+void mods_bkgdinst(void) {
+    mods_init();
+    mods_merge_archives();
+    if (!g_nmods || M32(0x10000u) != 0x48454258u /* "XBEH" */) {
+        return;
+    }
+    uint32_t base = M32(0x10104u), nsec = M32(0x1011Cu), sechdr = M32(0x10120u);
+    if (!base || nsec > 128) return;
+    uint32_t sh = 0;
+    for (uint32_t i = 0; i < nsec; i++) {
+        uint32_t s = sechdr + i * 0x38u;
+        uint32_t sname_va = M32(s + 20);
+        if (sname_va >= base && !strcmp((const char *)(g_mem + sname_va), "BKGDINST")) {
+            sh = s;
+            break;
+        }
+    }
+    if (!sh) return;
+    uint8_t *old = g_mem + M32(sh + 4);
+    uint32_t old_vsize = M32(sh + 8);
+    if (old_vsize < 20) return;
+    uint32_t ver = *(uint32_t *)(old + 0), total = *(uint32_t *)(old + 4);
+    uint32_t nfiles = *(uint32_t *)(old + 8), nchunks = *(uint32_t *)(old + 12), strsize = *(uint32_t *)(old + 16);
+    if (ver != 1 || nfiles > 256 || nchunks > 65536 || total > old_vsize ||
+        20 + 20 * nfiles + 28 * nchunks + strsize != total)
+        return;
+
+    const char *strs = (const char *)(old + 20 + 20 * nfiles + 28 * nchunks);
+    const uint8_t *old_chunks = old + 20 + 20 * nfiles;
+    uint8_t **rep_chunks = calloc(nfiles, sizeof(uint8_t *));
+    uint32_t *rep_cn = calloc(nfiles, sizeof(uint32_t));
+    uint32_t *rep_last = calloc(nfiles, sizeof(uint32_t));
+    int any = 0;
+
+    for (uint32_t i = 0; i < nfiles; i++) {
+        const uint32_t *fe = (const uint32_t *)(old + 20 + 20 * i);
+        const char *src = strs + fe[0];
+        if (!starts_with_i(src, "D:\\")) continue;
+
+        /* A complete replacement has its own chunk table and may have a different size.
+         * The guest path stays unchanged and mod_file resolves it on open. */
+        const char *replacement = mod_file(src + 2);
+        if (replacement) {
+            char manifest[MAX_PATH];
+            int len = snprintf(manifest, sizeof manifest, "%s.bkg", replacement);
+            FILE *fp = len > 0 && len < MAX_PATH ? fopen(manifest, "rb") : NULL;
+            uint32_t hdr[3];
+            if (fp && fread(hdr, 4, 3, fp) == 3 && hdr[0] == 0x31474B42u &&
+                hdr[1] >= 1 && hdr[1] <= 4096 && hdr[2] >= 1 && hdr[2] <= 0x400000u) {
+                uint8_t *chunks = malloc((size_t)hdr[1] * 28);
+                if (chunks && fread(chunks, 28, hdr[1], fp) == hdr[1] && fgetc(fp) == EOF) {
+                    rep_chunks[i] = chunks;
+                    rep_cn[i] = hdr[1];
+                    rep_last[i] = hdr[2];
+                    any = 1;
+                    fprintf(stderr, "[mods] BKGDINST replacement %s (%u chunks)\n", src, hdr[1]);
+                } else free(chunks);
+            }
+            if (fp) fclose(fp);
+            continue;
+        }
+        /* Legacy BDF1 files require conversion before the runtime can use them. */
+        char legacy[GPATH];
+        if (snprintf(legacy, sizeof legacy, "%s.bdf", src + 2) > 0) {
+            const char *legacy_path = mod_file(legacy);
+            if (legacy_path)
+                fprintf(stderr, "[mods] Unsupported legacy BDF: %s; convert with tools/make_patch.py\n", legacy_path);
+        }
+        /* Fall back to .bkg delta patches (chunk replacement, no size change) */
+        char bkg_paths[MAX_MODS][MAX_PATH];
+        int nbkg = mod_bkg_paths(src + 2, bkg_paths, MAX_MODS);
+        if (nbkg == 0) continue;
+
+        const uint32_t *fe_i = (const uint32_t *)(old + 20 + 20 * i);
+        uint32_t cstart = fe_i[2];
+        uint32_t cn = fe_i[3];
+        uint8_t *merged = malloc((size_t)cn * 28);
+        if (!merged) continue;
+        memcpy(merged, old_chunks + 28 * cstart, (size_t)cn * 28);
+
+        for (int j = 0; j < nbkg; j++) {
+            FILE *fp = fopen(bkg_paths[j], "rb");
+            if (!fp) continue;
+            uint32_t hdr[3] = {0};
+            if (fread(hdr, 4, 3, fp) == 3 && hdr[0] == 0x31474B42u /* "BKG1" */ &&
+                hdr[1] >= 1 && hdr[1] <= 4096 && hdr[2] >= 1 && hdr[2] <= 0x400000u) {
+                uint32_t bcn = hdr[1];
+                uint8_t *bcb = malloc((size_t)bcn * 28);
+                if (bcb && fread(bcb, 28, bcn, fp) == bcn && fgetc(fp) == EOF) {
+                    /* Merge: jedes .bkg-Eintrag nach Offset passend ersetzen.
+                     * Spätere Mods gewinnen bei gleicher Chunk-Position. */
+                    for (uint32_t k = 0; k < bcn; k++) {
+                        uint32_t boff = *(uint32_t *)(bcb + 28 * k);
+                        for (uint32_t m = 0; m < cn; m++) {
+                            uint32_t moff = *(uint32_t *)(merged + 28 * m);
+                            if (moff == boff) {
+                                if (m == cn - 1) rep_last[i] = hdr[2];
+                                memcpy(merged + 28 * m, bcb + 28 * k, 28);
+                                break;
+                            }
+                        }
+                    }
+                    any = 1;
+                    fprintf(stderr, "[mods] BKGDINST merged %s from %s (%u chunks)\n",
+                            src, bkg_paths[j], bcn);
+                } else {
+                    free(bcb);
+                }
+            }
+            fclose(fp);
+        }
+
+        rep_chunks[i] = merged;
+        rep_cn[i] = cn;
+        if (!rep_last[i]) rep_last[i] = fe_i[4];
+    }
+
+    if (any) {
+        uint32_t new_strsize = strsize;
+        uint32_t new_nchunks = 0;
+        for (uint32_t i = 0; i < nfiles; i++) {
+            const uint32_t *fe = (const uint32_t *)(old + 20 + 20 * i);
+            new_nchunks += rep_chunks[i] ? rep_cn[i] : fe[3];
+        }
+        uint32_t new_total = 20 + 20 * nfiles + 28 * new_nchunks + new_strsize;
+        uint8_t *buf = malloc(new_total);
+        if (buf) {
+            uint32_t *nh = (uint32_t *)buf;
+            nh[0] = ver; nh[1] = new_total; nh[2] = nfiles; nh[3] = new_nchunks; nh[4] = new_strsize;
+            uint32_t c_idx = 0;
+            uint8_t *c_dst = buf + 20 + 20 * nfiles;
+            char *str_dst = (char *)(buf + 20 + 20 * nfiles + 28 * new_nchunks);
+
+            /* Copy original string table first */
+            memcpy(str_dst, strs, strsize);
+            for (uint32_t i = 0; i < nfiles; i++) {
+                const uint32_t *ofe = (const uint32_t *)(old + 20 + 20 * i);
+                uint32_t *nfe = (uint32_t *)(buf + 20 + 20 * i);
+                uint32_t cn = rep_chunks[i] ? rep_cn[i] : ofe[3];
+                nfe[0] = ofe[0];
+                nfe[1] = ofe[1];
+                nfe[2] = c_idx;
+                nfe[3] = cn;
+                nfe[4] = rep_chunks[i] ? rep_last[i] : ofe[4];
+                const uint8_t *c_src = rep_chunks[i] ? rep_chunks[i] : old_chunks + 28 * ofe[2];
+                memcpy(c_dst + 28 * c_idx, c_src, 28 * cn);
+                c_idx += cn;
+            }
+            if (new_total <= old_vsize) {
+                memcpy(old, buf, new_total);
+                M32(sh + 8) = new_total;
+            } else {
+                uint32_t nva = kernel_alloc(new_total);
+                memcpy(g_mem + nva, buf, new_total);
+                M32(sh + 4) = nva;
+                M32(sh + 8) = new_total;
+            }
+            free(buf);
+        }
+    }
+
+    for (uint32_t i = 0; i < nfiles; i++) {
+        free(rep_chunks[i]);
+    }
+    free(rep_chunks);
+    free(rep_cn);
+    free(rep_last);
 }
 
 #define K(name) {#name, k_##name}

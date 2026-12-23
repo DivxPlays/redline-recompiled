@@ -54,6 +54,7 @@ void kernel_init(void);
 void game_load(void); /* runtime.c: the lifted game code (forza_recomp.dll), once g_mem is reserved */
 void kernel_call(X86Ctx *c, uint32_t ordinal);
 const char *guest_path_root(void);
+void mods_bkgdinst(void);
 
 uint32_t thread_env_init(X86Ctx *c, uint32_t stack_size, uint32_t tls_size);
 void thread_run_main(X86Ctx *c, uint32_t entry);
@@ -89,6 +90,7 @@ int cfg_video_lines(void);  /* main.c: VIDEOMODE 480 (default), 720 or 1080: the
 int cfg_saved(const char *key, int def);  /* main.c: recomp.ini [recomp] as saved, for the settings menu */
 void cfg_save(const char *key, int value);
 int cfg_get(const char *env, const char *key, int def); /* main.c: environment variable env, else as saved */
+void cfg_str(const char *key, char *out, int cap);
 #define DEF_RENDERSCALE 2  /* recomp.ini defaults the renderer and the settings menu share */
 #define DEF_ANISOTROPY 8
 #define DEF_FSR 1

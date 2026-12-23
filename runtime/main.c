@@ -423,6 +423,9 @@ static void replace_all(char *s, size_t cap, const char *what, const char *with)
         memcpy(p, with, nl);
     }
 }
+void cfg_str(const char *key, char *out, int cap) {
+    GetPrivateProfileStringA("recomp", key, "", out, (DWORD)cap, ini_path());
+}
 
 /* GitHub's new-issue page in the browser, filled in from this crash: what the box said, the version, Windows, the
  * game's video settings and the end of the log, with the player's user name, PC name and folders taken out. Nothing
@@ -602,6 +605,7 @@ int main(int argc, char **argv) {
     forza_init();
     achieve_init();
     kernel_init();
+    mods_bkgdinst();
 
     static X86Ctx ctx;
     thread_env_init(&ctx, 256 * 1024, 0);
