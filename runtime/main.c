@@ -20,7 +20,7 @@
 
 XbeInfo g_xbe;
 uint32_t g_ram_end = 0x08000000u;
-static uint32_t g_heap_top = GUEST_HEAP_BASE, g_kernel_top = KERNEL_BASE;
+static uint32_t g_heap_top = GUEST_HEAP_BASE, g_heap_vm_top, g_kernel_top = KERNEL_BASE;
 static char g_root[MAX_PATH];
 
 #pragma comment(lib, "onecore.lib") /* VirtualAlloc2 / MapViewOfFile3 */
@@ -75,8 +75,27 @@ void memwatch_poll(void) { /* the watchdog, once a second */
 static struct { uint32_t base, size; } g_free[MAX_FREE];
 static int g_nfree;
 #define BLOCK_SLOTS (1u << 16) /* open addressing on the block's address; va 0 marks an empty slot */
-static struct { uint32_t va, size; } g_blocks[BLOCK_SLOTS];
+static struct { uint32_t va, size, caller; uint8_t kind; } g_blocks[BLOCK_SLOTS];
 static uint32_t g_nblocks, g_live; /* blocks handed out, and their bytes */
+static uint32_t g_kind_blocks[GUEST_ALLOC_KIND_COUNT], g_kind_live[GUEST_ALLOC_KIND_COUNT];
+static uint32_t g_kind_total_blocks[GUEST_ALLOC_KIND_COUNT], g_kind_total_bytes[GUEST_ALLOC_KIND_COUNT];
+static const char *g_kind_names[GUEST_ALLOC_KIND_COUNT] = {
+    "other", "virtual", "contiguous", "system", "kernel-stack", "gpu", "pool", "thread-stack", "thread-tls",
+    "fiber-stack"};
+static void guest_heap_alignment_stats(uint32_t size, uint32_t align, uint32_t *largest, unsigned *fit) {
+    *largest = 0, *fit = 0;
+    for (int i = 0; i < g_nfree; i++) {
+        uint32_t b = g_free[i].base, e = b + g_free[i].size, a = (b + align - 1) & ~(align - 1);
+        uint32_t n = a < e ? e - a : 0;
+        if (n > *largest) *largest = n;
+        if (n >= size) (*fit)++;
+    }
+    uint32_t a = (g_heap_top + align - 1) & ~(align - 1);
+    uint32_t limit = g_heap_vm_top ? g_heap_vm_top : GUEST_RAM_END;
+    uint32_t n = a < limit ? limit - a : 0;
+    if (n > *largest) *largest = n;
+    if (n >= size) (*fit)++;
+}
 
 static uint32_t block_hash(uint32_t va) { return (va >> 4) * 2654435761u >> 16; }
 static uint32_t block_slot(uint32_t va) { /* va's slot, or the empty slot where it would go */
@@ -103,6 +122,16 @@ static void free_range(uint32_t base, uint32_t size) {
     if (base + size == g_heap_top) { /* the top block: lower the top, and past a free range that now ends there */
         g_heap_top = base;
         if (g_nfree && g_free[g_nfree - 1].base + g_free[g_nfree - 1].size == g_heap_top) g_heap_top = g_free[--g_nfree].base;
+        return;
+    }
+    if (g_heap_vm_top && base == g_heap_vm_top) {
+        g_heap_vm_top += size; /* the lowest block in the downward-growing VM arena */
+        for (int i = 0; i < g_nfree; i++)
+            if (g_free[i].base == g_heap_vm_top) {
+                g_heap_vm_top += g_free[i].size;
+                memmove(&g_free[i], &g_free[i + 1], (--g_nfree - i) * sizeof g_free[0]);
+                i = -1; /* absorb any adjacent free extents */
+            }
         return;
     }
     int i = 0;
@@ -133,54 +162,190 @@ void guest_heap_stats(uint32_t *live, uint32_t *top, uint32_t *free_bytes, uint3
     }
 }
 
-uint32_t guest_alloc(uint32_t size, uint32_t align) {
+void guest_heap_log(void) {
+    uint32_t live, top, free_bytes, largest;
+    guest_heap_stats(&live, &top, &free_bytes, &largest);
+    uint32_t largest_4k, largest_64k;
+    unsigned fit_4k, fit_64k;
+    guest_heap_alignment_stats(0x1000, 0x1000, &largest_4k, &fit_4k);
+    guest_heap_alignment_stats(0x1000, 0x10000, &largest_64k, &fit_64k);
+    uint32_t limit = g_heap_vm_top ? g_heap_vm_top : GUEST_RAM_END;
+    uint32_t tail = limit > g_heap_top ? limit - g_heap_top : 0;
+    fprintf(stderr, "[heap] top=%X tail=%X live=%X blocks=%u free=%X ranges=%d largest=%X "
+                    "largest-4k@4k=%X fit-4k@4k=%u largest-4k@64k=%X fit-4k@64k=%u\n",
+            top, tail, live, g_nblocks, free_bytes, g_nfree, largest, largest_4k, fit_4k, largest_64k, fit_64k);
+    for (unsigned i = 0; i < GUEST_ALLOC_KIND_COUNT; i++)
+        if (g_kind_blocks[i] || g_kind_total_blocks[i])
+            fprintf(stderr, "[heap] %-13s live=%X blocks=%u total=%X allocations=%u\n", g_kind_names[i],
+                    g_kind_live[i], g_kind_blocks[i], g_kind_total_bytes[i], g_kind_total_blocks[i]);
+}
+
+void guest_heap_dump(void) {
+    guest_heap_log();
+    fprintf(stderr, "[heap] free-range map (%d ranges)\n", g_nfree);
+    for (int i = 0; i < g_nfree; i++)
+        fprintf(stderr, "[heap free] %08X-%08X size=%X\n", g_free[i].base, g_free[i].base + g_free[i].size,
+                g_free[i].size);
+    fprintf(stderr, "[heap] live-block map (%u blocks)\n", g_nblocks);
+    for (uint32_t i = 0; i < BLOCK_SLOTS; i++)
+        if (g_blocks[i].va)
+            fprintf(stderr, "[heap block] %08X size=%X source=%s caller=%08X\n", g_blocks[i].va, g_blocks[i].size,
+                    g_kind_names[g_blocks[i].kind], g_blocks[i].caller);
+}
+
+static uint32_t guest_alloc_kind_ex(uint32_t size, uint32_t align, unsigned kind, int top_down, int zero) {
+    if (kind >= GUEST_ALLOC_KIND_COUNT) kind = GUEST_ALLOC_OTHER;
     if (align < 16) align = 16;
     size = size ? (size + 15) & ~15u : 16;
-    uint32_t va = 0;
-    for (int i = 0; i < g_nfree && !va; i++) {
-        uint32_t b = g_free[i].base, e = b + g_free[i].size, a = (b + align - 1) & ~(align - 1);
-        if (a < b || a >= e || e - a < size) continue;
-        if (a + size == e) {
-            if (a == b) memmove(&g_free[i], &g_free[i + 1], (--g_nfree - i) * sizeof g_free[0]);
-            else g_free[i].size = a - b;
-        } else if (a == b) {
-            g_free[i].base = a + size, g_free[i].size = e - a - size;
-        } else {
-            if (g_nfree == MAX_FREE) continue;
-            memmove(&g_free[i + 2], &g_free[i + 1], (g_nfree++ - i - 1) * sizeof g_free[0]);
-            g_free[i].size = a - b;
-            g_free[i + 1].base = a + size, g_free[i + 1].size = e - a - size;
+    uint32_t caller = t_ctx ? t_ctx->last_fn : 0;
+    int trace_alloc = getenv("HEAPDUMP") && (size >= 0x100000 || align >= 0x10000);
+    if (trace_alloc) {
+        fprintf(stderr, "[heap-large] request size=%X align=%X source=%s caller=%08X", size, align,
+                g_kind_names[kind], caller);
+        if (t_ctx) for (uint32_t sp = t_ctx->esp, n = 0; sp < t_ctx->esp + 0x100 && n < 8; sp += 4) {
+            uint32_t ra = M32(sp);
+            if (ra >= g_xbe.base && ra < g_xbe.base + g_xbe.image_size)
+                fprintf(stderr, " ra%u=%08X", ++n, ra);
         }
-        va = a;
+        fprintf(stderr, "\n");
+        int free_fit = 0;
+        if (getenv("HEAPSTOP") && size >= 0x4B8000 && align >= 0x10000)
+            for (int i = 0; i < g_nfree; i++) {
+                uint32_t b = g_free[i].base, e = b + g_free[i].size, a = (b + align - 1) & ~(align - 1);
+                if (a >= b && a < e && e - a >= size) { free_fit = 1; break; }
+            }
+        if (getenv("HEAPSTOP") && size >= 0x4B8000 && align >= 0x10000) {
+            uint32_t tail = (g_heap_top + align - 1) & ~(align - 1);
+            uint32_t limit = g_heap_vm_top ? g_heap_vm_top : GUEST_RAM_END;
+            if (tail >= g_heap_top && tail <= limit && limit - tail >= size) free_fit = 1;
+        }
+        if (getenv("HEAPSTOP") && size >= 0x4B8000 && align >= 0x10000 && !free_fit) {
+            fprintf(stderr, "[heap] HEAPSTOP matched large aligned request with no reusable extent or heap tail; writing snapshot and stopping\n");
+            guest_heap_dump();
+            fflush(stderr);
+            ExitProcess(86);
+        }
+    }
+    /* A first-fit choice lets tiny allocations split the earliest large hole and can leave many small unusable
+     * extents. For ordinary allocations, consume the tightest fitting reusable range; top-down VM requests still
+     * take the highest-address fit to preserve TOP_DOWN placement. */
+    uint32_t va = 0;
+    int chosen = -1;
+    uint32_t chosen_addr = 0, chosen_waste = UINT32_MAX;
+    for (int step = 0; step < g_nfree; step++) {
+        int i = top_down ? g_nfree - 1 - step : step;
+        uint32_t b = g_free[i].base, e = b + g_free[i].size, a = (b + align - 1) & ~(align - 1);
+        if (top_down) a = (e - b >= size) ? ((e - size) & ~(align - 1)) : 0;
+        if (a < b || a >= e || e - a < size) continue;
+        if (top_down) { chosen = i; chosen_addr = a; break; }
+        uint32_t waste = g_free[i].size - size;
+        if (chosen < 0 || waste < chosen_waste) chosen = i, chosen_addr = a, chosen_waste = waste;
+    }
+    if (chosen >= 0) {
+        int i = chosen;
+        uint32_t a = chosen_addr;
+        uint32_t b = g_free[i].base, e = b + g_free[i].size;
+        uint32_t after = e - (a + size), before = a - b;
+        if (before && after && g_nfree == MAX_FREE) {
+            /* Leave this split-requiring range untouched; bump allocation can still succeed below. */
+            chosen = -1;
+        } else if (before && after) {
+            memmove(&g_free[i + 2], &g_free[i + 1], (g_nfree++ - i - 1) * sizeof g_free[0]);
+            g_free[i].size = before;
+            g_free[i + 1].base = a + size, g_free[i + 1].size = after;
+        } else if (before) g_free[i].size = before;
+        else if (after) g_free[i].base = a + size, g_free[i].size = after;
+        else memmove(&g_free[i], &g_free[i + 1], (--g_nfree - i) * sizeof g_free[0]);
+        if (chosen >= 0) va = a;
     }
     if (!va) {
-        va = (g_heap_top + align - 1) & ~(align - 1);
-        if (va + size < va || va + size > GUEST_RAM_END) {
+        if (top_down) {
+            uint32_t old_top = g_heap_vm_top ? g_heap_vm_top : (g_heap_vm_top = GUEST_RAM_END);
+            va = old_top >= size ? (old_top - size) & ~(align - 1) : 0;
+            if (!va || va < g_heap_top) va = 0;
+            if (va) {
+                g_heap_vm_top = va;
+                uint32_t gap_base = va + size;
+                if (gap_base < old_top) free_range(gap_base, old_top - gap_base);
+            }
+        } else {
+            va = (g_heap_top + align - 1) & ~(align - 1);
+            uint32_t limit = g_heap_vm_top ? g_heap_vm_top : GUEST_RAM_END;
+            if (va + size < va || va + size > limit) va = 0;
+            else {
+                uint32_t gap = g_heap_top;
+                g_heap_top = va + size;
+                if (va > gap) free_range(gap, va - gap);
+            }
+        }
+        if (!va) {
             uint32_t live, top, free_bytes, largest;
+            uint32_t aligned_largest;
+            unsigned aligned_fit;
             guest_heap_stats(&live, &top, &free_bytes, &largest);
-            fprintf(stderr, "guest heap exhausted (want %X aligned %X at %08X; %d free ranges, %X bytes, the largest %X; "
-                    "%u live blocks, %X bytes)\n", size, align, va, g_nfree, free_bytes, largest, g_nblocks, live);
+            guest_heap_alignment_stats(size, align, &aligned_largest, &aligned_fit);
+            uint32_t caller = t_ctx ? t_ctx->last_fn : 0;
+            fprintf(stderr, "guest heap exhausted (want %X aligned %X at %08X; source %s caller %08X; %d free ranges, "
+                            "%X bytes, the largest %X; %u live blocks, %X bytes)\n",
+                    size, align, va, g_kind_names[kind], caller, g_nfree, free_bytes, largest, g_nblocks, live);
+            fprintf(stderr, "[heap] failed request size=%X align=%X aligned-largest=%X fitting-ranges=%u\n", size,
+                    align, aligned_largest, aligned_fit);
+            if (getenv("HEAPDUMP")) {
+                fprintf(stderr, "[heap] largest free ranges for failed request:\n");
+                int shown[8], nshown = 0;
+                for (int i = 0; i < 8; i++) shown[i] = -1;
+                for (int rank = 0; rank < 8; rank++) {
+                    int best = -1;
+                    for (int i = 0; i < g_nfree; i++) {
+                        if (g_free[i].size < size) continue;
+                        int used = 0;
+                        for (int r = 0; r < nshown; r++) used |= shown[r] == i;
+                        if (used) continue;
+                        if (best < 0 || g_free[i].size > g_free[best].size) best = i;
+                    }
+                    if (best < 0) break;
+                    shown[nshown++] = best;
+                    fprintf(stderr, "[heap] candidate %08X-%08X size=%X\n", g_free[best].base,
+                            g_free[best].base + g_free[best].size, g_free[best].size);
+                }
+            }
+            guest_heap_log();
             for (int i = 0; i < 64 && g_alloc_by_fn[i].fn; i++)
                 if (g_alloc_by_fn[i].bytes >= 0x100000)
                     fprintf(stderr, "  by %08X: %u allocations, %X bytes\n", g_alloc_by_fn[i].fn, g_alloc_by_fn[i].n,
                             g_alloc_by_fn[i].bytes);
             fatal_exit(1);
         }
-        uint32_t gap = g_heap_top;
-        g_heap_top = va + size;
-        if (va > gap) free_range(gap, va - gap); /* what the alignment skipped */
     }
     uint32_t s = block_slot(va);
-    if (g_nblocks < BLOCK_SLOTS * 3 / 4) g_blocks[s].va = va, g_blocks[s].size = size, g_nblocks++, g_live += size;
+    if (g_nblocks < BLOCK_SLOTS * 3 / 4) {
+        g_blocks[s].va = va, g_blocks[s].size = size, g_blocks[s].kind = (uint8_t)kind,
+        g_blocks[s].caller = t_ctx ? t_ctx->last_fn : 0;
+        g_nblocks++, g_live += size;
+        g_kind_blocks[kind]++, g_kind_live[kind] += size;
+    }
+    g_kind_total_blocks[kind]++, g_kind_total_bytes[kind] += size;
     uint32_t fn = t_ctx ? t_ctx->last_fn : 0;
+    if (kind == GUEST_ALLOC_OTHER && size <= 0x1000 && getenv("HEAPDUMP"))
+        fprintf(stderr, "[heap-small] alloc va=%08X size=%X align=%X caller=%08X\n", va, size, align, fn);
     int k = 0;
     while (k < 63 && g_alloc_by_fn[k].fn && g_alloc_by_fn[k].fn != fn) k++;
     g_alloc_by_fn[k].fn = fn, g_alloc_by_fn[k].bytes += size, g_alloc_by_fn[k].n++;
-    memset(g_mem + va, 0, size);
+    if (zero) memset(g_mem + va, 0, size);
     if (g_watch && g_watch - va < size)
         fprintf(stderr, "[watch] %08X is in guest_alloc %08X+%X (function %08X)\n", g_watch, va, size, t_ctx ? t_ctx->last_fn : 0);
     return va;
 }
+
+uint32_t guest_alloc_kind(uint32_t size, uint32_t align, unsigned kind) {
+    return guest_alloc_kind_ex(size, align, kind, 0, 1);
+}
+
+uint32_t guest_alloc_virtual(uint32_t size, uint32_t page_size, int top_down, int zero) {
+    return guest_alloc_kind_ex(size, page_size, GUEST_ALLOC_VIRTUAL, top_down, zero);
+}
+
+uint32_t guest_alloc(uint32_t size, uint32_t align) { return guest_alloc_kind(size, align, GUEST_ALLOC_OTHER); }
 
 /* returns a block guest_alloc handed out (any RAM alias of its address); returns its size, 0 if va is not one */
 uint32_t guest_free(uint32_t va) {
@@ -188,8 +353,14 @@ uint32_t guest_free(uint32_t va) {
     else if (va - WC_ALIAS < GUEST_RAM_END) va -= WC_ALIAS;
     uint32_t s = block_slot(va), size = g_blocks[s].size;
     if (!g_blocks[s].va) return 0;
+    unsigned kind = g_blocks[s].kind;
+    if (kind == GUEST_ALLOC_OTHER && size <= 0x1000 && getenv("HEAPDUMP"))
+        fprintf(stderr, "[heap-small] free va=%08X size=%X alloc=%08X caller=%08X\n", va, size,
+                g_blocks[s].caller, t_ctx ? t_ctx->last_fn : 0);
     block_remove(s);
     g_nblocks--, g_live -= size;
+    if (kind < GUEST_ALLOC_KIND_COUNT && g_kind_blocks[kind])
+        g_kind_blocks[kind]--, g_kind_live[kind] -= size;
     free_range(va, size);
     return size;
 }
@@ -204,12 +375,22 @@ uint32_t guest_block_size(uint32_t va) {
 /* allocate, free out of order, reuse holes: freeing everything must restore the heap exactly. 64 KiB alignment keeps
  * the layout fixed (no such block fits the gap below the first one, wherever the heap top starts). */
 void guest_alloc_selftest(void) {
-    uint32_t top = g_heap_top, nfree = g_nfree, a = guest_alloc(0x20000, 0x10000), b = guest_alloc(0x10000, 0x10000),
+    uint32_t top = g_heap_top, vm_top = g_heap_vm_top, nfree = g_nfree,
+             a = guest_alloc(0x20000, 0x10000), b = guest_alloc(0x10000, 0x10000),
              big = guest_alloc(0x20000, 0x10000), d = guest_alloc(0x10000, 0x10000);
     int ok = guest_free(b) == 0x10000 && guest_free(big) == 0x20000;
     uint32_t e = guest_alloc(0x10000, 0x10000), f = guest_alloc(0x20000, 0x10000); /* first fit: b's hole, big's */
     ok = ok && e == b && f == big && d == big + 0x20000 && guest_block_size(PHYS_ALIAS + a) == 0x20000;
-    ok = ok && guest_free(e) && guest_free(a) && guest_free(f) && guest_free(d) && !guest_free(d);    ok = ok && g_heap_top == top && (uint32_t)g_nfree == nfree;
+    ok = ok && guest_free(e) && guest_free(a) && guest_free(f) && guest_free(d) && !guest_free(d);
+    uint32_t v1 = guest_alloc_virtual(0x1000, 0x1000, 1, 1), v2 = guest_alloc_virtual(0x1000, 0x1000, 1, 1);
+    ok = ok && v1 == vm_top - 0x1000 && v2 == v1 - 0x1000 && guest_free(v1) == 0x1000 &&
+         guest_free(v2) == 0x1000;
+    uint32_t nz = guest_alloc_virtual(0x1000, 0x1000, 1, 0);
+    M32(nz) = 0xA55A3CC3;
+    ok = ok && guest_free(nz) == 0x1000;
+    uint32_t nz_reuse = guest_alloc_virtual(0x1000, 0x1000, 1, 0);
+    ok = ok && nz_reuse == nz && M32(nz_reuse) == 0xA55A3CC3 && guest_free(nz_reuse) == 0x1000;
+    ok = ok && g_heap_top == top && g_heap_vm_top == vm_top && (uint32_t)g_nfree == nfree;
     if (!ok) {
         fprintf(stderr, "runtime: guest_alloc self-test failed\n");
         abort();
@@ -559,6 +740,7 @@ int main(int argc, char **argv) {
      * (GitHub #17); the write-combined alias of RAM must end below the NV2A registers (WC_ALIAS + RAM <= NV2A_BASE,
      * so 208 MiB at most) */
     if (cfg_video_lines() >= 720) g_ram_end = 0x0C000000u;
+    g_heap_vm_top = g_ram_end;
     g_mem = VirtualAlloc2(GetCurrentProcess(), NULL, 0x100000000ull, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                           PAGE_NOACCESS, NULL, 0);
     g_ram = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, GUEST_RAM_END, NULL);

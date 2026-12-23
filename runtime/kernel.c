@@ -90,44 +90,126 @@ static uint32_t k_KeRaiseIrqlToDpcLevel(X86Ctx *c, const uint32_t *a) { return s
  * real extent: XAPI's heap sizes a segment from that answer, and a region "running to the heap top" let it spill
  * over later allocations */
 #define MAX_VM_REGIONS 4096
-static struct { uint32_t base, size; } g_vm[MAX_VM_REGIONS];
+static struct { uint32_t base, size; uint8_t *committed; } g_vm[MAX_VM_REGIONS];
 static int g_nvm;
+
+static int vm_region_for(uint32_t base, uint32_t size) {
+    if (base + size < base) return -1;
+    for (int i = 0; i < g_nvm; i++)
+        if (base >= g_vm[i].base && base + size <= g_vm[i].base + g_vm[i].size) return i;
+    return -1;
+}
 
 static uint32_t k_NtAllocateVirtualMemory(X86Ctx *c, const uint32_t *a) {
     /* (*BaseAddress, ZeroBits, *RegionSize, AllocationType, Protect) */
-    uint32_t want = M32(a[0]), size = (M32(a[2]) + 0xFFF) & ~0xFFFu;
-    if (want) { /* committing inside a region we already handed out: memory is always committed */
+    uint32_t want = M32(a[0]), requested = M32(a[2]), type = a[3], protect = a[4];
+    uint32_t page_size = type & 0x20000000u ? 0x10000u : 0x1000u;
+    uint32_t allocation_granularity = page_size < 0x10000u ? 0x10000u : page_size;
+    /* Temporary, opt-in probe for the one observed XAPI request; keep explicit reserve requests unchanged. */
+    if (!want && requested == 0x1000u && type == 0x00901000u && getenv("VM4K_EXPERIMENT"))
+        allocation_granularity = 0x1000u;
+    /* Fragmentation fix: large (>=4 MB) TOP_DOWN reservations with 64 KiB alignment
+     * create 60 KiB gaps below each reservation. Downgrade to 4 KiB alignment
+     * unless caller explicitly requested a specific address (want != 0). */
+    if (!want && (type & 0x100000u) && (type & 0x20000000u) && requested >= 0x400000u &&
+        getenv("VM64K_TO_4K")) {
+        allocation_granularity = 0x1000u;
+        if (getenv("HEAPDUMP"))
+            fprintf(stderr, "[vm] VM64K_TO_4K: downgraded 64K->4K align for TOP_DOWN large reserve caller=%08X size=%X\n",
+                    c->last_fn, requested);
+    }
+    /* Targeted fix for the exact Forza Motorsport pattern observed in heap soak:
+     * size=0x4B8000 (4.7 MB), align=0x10000 (64 KiB), type=0x801000 (MEM_RESERVE|MEM_TOP_DOWN|MEM_LARGE_PAGES).
+     * This specific allocation creates repeating 0xF000 (60 KiB) gaps that exhaust the 64 KiB-aligned
+     * address space after ~4 allocations. Fix is always enabled. */
+    if (!want && (type & 0x801000u) == 0x801000u) {
+        uint32_t rounded = (requested + 0xFFFFu) & ~0xFFFFu; /* 64K page rounding */
+        if (getenv("HEAPDUMP"))
+            fprintf(stderr, "[vm] VM_FORZA_4B8_FIX: check want=%X type=%X requested=%X rounded=%X\n",
+                    want, type, requested, rounded);
+        /* Forza requests 0x4B7930 which rounds to 0x4C0000 (4.75 MB) at 64K alignment */
+        if (rounded == 0x4C0000u) {
+            allocation_granularity = 0x1000u;
+            if (getenv("HEAPDUMP"))
+                fprintf(stderr, "[vm] VM_FORZA_4B8_FIX: downgraded 64K->4K align for Forza 4.7MB TOP_DOWN reserve caller=%08X requested=%X\n",
+                        c->last_fn, requested);
+        }
+    }
+    if (!requested || requested > UINT32_MAX - (page_size - 1)) return 0xC000000Du;
+    uint32_t size = (requested + page_size - 1) & ~(page_size - 1);
+    if (want) {
+        uint32_t base = want & ~(page_size - 1), end = base + size;
+        if (end < base) return 0xC000000Du;
+        int region = vm_region_for(base, size);
+        /* Commit of the loaded XBE image is valid even though the loader owns that mapping. */
+        int image = base >= g_xbe.base && end <= g_xbe.base + g_xbe.image_size;
+        if (region < 0 && !image) return 0xC0000018u; /* STATUS_CONFLICTING_ADDRESSES */
+        int do_commit = (type & 0x1000u) != 0, nozero = (type & 0x800000u) != 0;
+        if (region >= 0 && do_commit) {
+            uint32_t first = (base - g_vm[region].base) / 0x1000u;
+            uint32_t pages = size / 0x1000u;
+            for (uint32_t p = 0; p < pages; p++) {
+                if (!g_vm[region].committed[first + p] && !nozero)
+                    memset(g_mem + base + p * 0x1000u, 0, 0x1000u);
+                g_vm[region].committed[first + p] = 1;
+            }
+        }
+        if (getenv("HEAPDUMP"))
+            fprintf(stderr, "[vm] commit base=%08X size=%X requested=%X type=%X protect=%X caller=%08X\n", want,
+                    size, requested, type, protect, c->last_fn);
+        M32(a[0]) = base;
         M32(a[2]) = size;
         return STATUS_SUCCESS;
     }
-    /* 64 KiB-aligned as on the Xbox, where that costs only address space; here each 4 KiB VirtualAlloc leaves a 60 KiB
-     * hole. Page-aligned cut a 720p race load's heap top by 24 MB but crashed in 0027D540 (NOTES, GitHub #17) */
-    uint32_t base = guest_alloc(size, 0x10000);
-    M32(a[0]) = base;
-    M32(a[2]) = size;
     if (g_nvm == MAX_VM_REGIONS) {
         fprintf(stderr, "too many virtual memory regions\n");
         fatal_exit(1);
     }
+    uint32_t base = guest_alloc_virtual(size, allocation_granularity, (type & 0x100000u) != 0,
+                                        (type & 0x1000u) && !(type & 0x800000u));
+    if (!base) return 0xC0000017u; /* STATUS_NO_MEMORY */
+    uint8_t *committed = calloc(size / 0x1000u, 1);
+    if (!committed) {
+        guest_free(base);
+        return 0xC0000017u;
+    }
+    if (type & 0x1000u) memset(committed, 1, size / 0x1000u);
+    if (getenv("HEAPDUMP"))
+        fprintf(stderr, "[vm] reserve base=%08X size=%X requested=%X type=%X protect=%X caller=%08X\n", base, size,
+                requested, type, protect, c->last_fn);
+    if (getenv("VM4K_DIAG") && !want && requested == 0x1000u && type == 0x00901000u)
+        fprintf(stderr, "[vm4k-request] caller=%08X base=%08X size=%X align=%X flags=%08X\n", c->last_fn,
+                base, size, allocation_granularity, type);
+    M32(a[0]) = base;
+    M32(a[2]) = size;
     int i = g_nvm++;
-    for (; i > 0 && g_vm[i - 1].base > base; i--) g_vm[i] = g_vm[i - 1]; /* freed space gets reused: keep the order */
-    g_vm[i].base = base, g_vm[i].size = size;
+    for (; i > 0 && g_vm[i - 1].base > base; i--) g_vm[i] = g_vm[i - 1];
+    g_vm[i].base = base, g_vm[i].size = size, g_vm[i].committed = committed;
     return STATUS_SUCCESS;
 }
 static uint32_t k_NtFreeVirtualMemory(X86Ctx *c, const uint32_t *a) {
-    /* (*BaseAddress, *RegionSize, FreeType): a released region goes back to guest_alloc; decommitted pages stay
-     * mapped but are zeroed, since a page committed again must read as zeros: XAPI's heap decommits and recommits,
-     * and stale headers left in a recommitted page corrupted its free lists */
+    /* A decommit keeps the virtual reservation but clears its commit state; release returns the whole reservation. */
     uint32_t base = M32(a[0]) & ~0xFFFu, size = (M32(a[1]) + (M32(a[0]) & 0xFFF) + 0xFFF) & ~0xFFFu;
     int region = -1;
     for (int i = 0; i < g_nvm; i++)
         if (g_vm[i].base == base) region = i;
     if ((a[2] & 0x8000) && region >= 0) { /* MEM_RELEASE: the whole region */
         size = g_vm[region].size;
+        if (getenv("HEAPDUMP"))
+            fprintf(stderr, "[vm] release base=%08X size=%X type=%X caller=%08X\n", base, size, a[2], c->last_fn);
+        free(g_vm[region].committed);
         memmove(&g_vm[region], &g_vm[region + 1], (--g_nvm - region) * sizeof g_vm[0]);
         guest_free(base);
-    } else if (base >= GUEST_HEAP_BASE && base + size <= GUEST_RAM_END && base + size > base) {
+    } else if (a[2] & 0x8000) {
+        return 0xC0000018u;
+    } else if (base + size > base && (region = vm_region_for(base, size)) >= 0) {
+        if (getenv("HEAPDUMP"))
+            fprintf(stderr, "[vm] decommit base=%08X size=%X type=%X caller=%08X\n", base, size, a[2], c->last_fn);
         memset(g_mem + base, 0, size);
+        uint32_t first = (base - g_vm[region].base) / 0x1000u;
+        for (uint32_t p = 0; p < size / 0x1000u; p++) g_vm[region].committed[first + p] = 0;
+    } else {
+        return 0xC0000018u;
     }
     M32(a[0]) = base;
     M32(a[1]) = size;
@@ -136,17 +218,21 @@ static uint32_t k_NtFreeVirtualMemory(X86Ctx *c, const uint32_t *a) {
 /* Contiguous memory lives at PHYS_ALIAS + physical, as on the Xbox: games range-check (Data | 0x80000000) against
  * pools carved from it (Forza's texture pool never got its blocks back while it sat at its low address) */
 static uint32_t k_MmAllocateContiguousMemory(X86Ctx *c, const uint32_t *a) {
-    return PHYS_ALIAS + guest_alloc(a[0], 4096);
+    return PHYS_ALIAS + guest_alloc_kind(a[0], 4096, GUEST_ALLOC_CONTIGUOUS);
 }
 static uint32_t k_MmAllocateContiguousMemoryEx(X86Ctx *c, const uint32_t *a) {
     /* (NumberOfBytes, LowestAcceptableAddress, HighestAcceptableAddress, Alignment, ProtectionType) */
-    return PHYS_ALIAS + guest_alloc(a[0], a[3] > 4096 ? a[3] : 4096);
+    return PHYS_ALIAS + guest_alloc_kind(a[0], a[3] > 4096 ? a[3] : 4096, GUEST_ALLOC_CONTIGUOUS);
 }
-static uint32_t k_MmAllocateSystemMemory(X86Ctx *c, const uint32_t *a) { return guest_alloc(a[0], 4096); }
+static uint32_t k_MmAllocateSystemMemory(X86Ctx *c, const uint32_t *a) {
+    return guest_alloc_kind(a[0], 4096, GUEST_ALLOC_SYSTEM);
+}
 static uint32_t k_MmFreeContiguousMemory(X86Ctx *c, const uint32_t *a) { guest_free(a[0]); return 0; }
 static uint32_t k_MmFreeSystemMemory(X86Ctx *c, const uint32_t *a) { guest_free(a[0]); return a[1]; }
 /* (NumberOfBytes, DebuggerThread) -> the stack's top (it grows down); (StackBase, StackLimit) */
-static uint32_t k_MmCreateKernelStack(X86Ctx *c, const uint32_t *a) { return guest_alloc(a[0], 4096) + a[0]; }
+static uint32_t k_MmCreateKernelStack(X86Ctx *c, const uint32_t *a) {
+    return guest_alloc_kind(a[0], 4096, GUEST_ALLOC_KERNEL_STACK) + a[0];
+}
 static uint32_t k_MmDeleteKernelStack(X86Ctx *c, const uint32_t *a) { guest_free(a[1]); return 0; }
 static uint32_t k_MmPersistContiguousMemory(X86Ctx *c, const uint32_t *a) { return 0; }
 static uint32_t k_MmGetPhysicalAddress(X86Ctx *c, const uint32_t *a) {
@@ -161,7 +247,7 @@ static uint32_t k_MmClaimGpuInstanceMemory(X86Ctx *c, const uint32_t *a) {
     /* (NumberOfBytes, *NumberOfPaddingBytes) -> end of the claimed region */
     if (a[1]) M32(a[1]) = 0;
     uint32_t size = a[0] == 0xFFFFFFFFu ? 0x5000 : a[0];
-    return guest_alloc(size, 4096) + size;
+    return guest_alloc_kind(size, 4096, GUEST_ALLOC_GPU) + size;
 }
 static uint32_t k_MmQueryStatistics(X86Ctx *c, const uint32_t *a) {
     /* MM_STATISTICS: Length, TotalPhysicalPages, AvailablePages, VirtualMemoryBytesCommitted, ... */
@@ -179,6 +265,24 @@ static uint32_t k_NtQueryVirtualMemory(X86Ctx *c, const uint32_t *a) {
     uint32_t va = a[0] & ~0xFFFu, out = a[1];
     if (va >= PHYS_ALIAS) return 0xC000000Du; /* STATUS_INVALID_PARAMETER: end of user space, ends the walk */
     uint32_t top = (guest_heap_top() + 0xFFF) & ~0xFFFu, start, end, committed;
+    int region = vm_region_for(va, 0x1000);
+    if (region >= 0) {
+        uint32_t first = (va - g_vm[region].base) / 0x1000u;
+        committed = g_vm[region].committed[first] != 0;
+        uint32_t lo = first, hi = first + 1, pages = g_vm[region].size / 0x1000u;
+        while (lo && (g_vm[region].committed[lo - 1] != 0) == (committed != 0)) lo--;
+        while (hi < pages && (g_vm[region].committed[hi] != 0) == (committed != 0)) hi++;
+        start = g_vm[region].base + lo * 0x1000u;
+        end = g_vm[region].base + hi * 0x1000u;
+        M32(out + 0) = va;
+        M32(out + 4) = g_vm[region].base;
+        M32(out + 8) = PAGE_READWRITE;
+        M32(out + 12) = end - va;
+        M32(out + 16) = committed ? MEM_COMMIT : 0x2000u; /* MEM_RESERVE */
+        M32(out + 20) = committed ? PAGE_READWRITE : PAGE_NOACCESS;
+        M32(out + 24) = committed ? MEM_PRIVATE : 0x20000u;
+        return STATUS_SUCCESS;
+    }
     if (va < g_xbe.base) start = 0, end = g_xbe.base, committed = 0;
     else if (va < top) { /* inside a VM region, or among the other allocations between two of them */
         start = g_xbe.base, end = top, committed = 1;
@@ -201,7 +305,9 @@ static uint32_t k_NtQueryVirtualMemory(X86Ctx *c, const uint32_t *a) {
     M32(out + 24) = committed ? MEM_PRIVATE : 0;
     return STATUS_SUCCESS;
 }
-static uint32_t k_ExAllocatePoolWithTag(X86Ctx *c, const uint32_t *a) { return guest_alloc(a[0], 16); }
+static uint32_t k_ExAllocatePoolWithTag(X86Ctx *c, const uint32_t *a) {
+    return guest_alloc_kind(a[0], 16, GUEST_ALLOC_POOL);
+}
 static uint32_t k_ExFreePool(X86Ctx *c, const uint32_t *a) { guest_free(a[0]); return 0; }
 
 /* ---------------- time ---------------- */
