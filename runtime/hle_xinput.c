@@ -168,7 +168,7 @@ static DWORD WINAPI sdl_thread(void *ready) {
         for (int i = 0; i < 4; i++) {
             /* Wheel callbacks stop when a race ends. Clear the last request here too,
              * so the SDL thread cannot keep resending it while a menu is open. */
-            if (!forza_racing()) g_slot[i].trig_rumble[0] = g_slot[i].trig_rumble[1] = 0;
+            if (!racing) g_slot[i].trig_rumble[0] = g_slot[i].trig_rumble[1] = 0;
             if (!g_slot[i].pad) continue;
             read_gamepad(g_slot[i].pad, &g_slot[i].state);
             int held = g_slot[i].state.buttons != 0;
