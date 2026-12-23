@@ -11,6 +11,12 @@
 - ...
 -->
 
+## Unreleased
+
+### Changed
+- The launcher recognizes the supported USA Rev 1 and World game executables and builds for the detected edition.
+  Switching editions rebuilds with that edition's address profile.
+
 ## 0.3.0 Alpha (2026-11-12)
 
 ### New

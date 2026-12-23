@@ -12,14 +12,18 @@ uint8_t *g_mem;
  * (o_) the hle_*.c wrappers call */
 static const FuncEntry *g_func_table;
 static uint32_t g_func_count;
-GuestFn o_000340C0, o_000597E0, o_00098230, o_000B0A50, o_0035B040, o_003A99B0, o_003ACF90, o_003BFCA0, o_003C2A52;
+GuestFn FORZA_ORIG_STRING_LOOKUP, FORZA_ORIG_HUMAN_CONTROLS, FORZA_ORIG_UI_SWITCH,
+        FORZA_ORIG_CAR_DRIVERS, FORZA_ORIG_MAIN_MENU, FORZA_ORIG_BINK_OPEN, FORZA_ORIG_BINK_COPY,
+        FORZA_ORIG_LOCK_2D_SURFACE, FORZA_ORIG_DMA_CREATE;
 
 /* after g_mem is reserved: the DLL gets it, the runtime its table and originals */
 void game_load(void) {
     static const struct { const char *name; GuestFn *fn; } origs[] = {
-        {"o_000340C0", &o_000340C0}, {"o_000597E0", &o_000597E0}, {"o_00098230", &o_00098230},
-        {"o_000B0A50", &o_000B0A50}, {"o_0035B040", &o_0035B040}, {"o_003A99B0", &o_003A99B0},
-        {"o_003ACF90", &o_003ACF90}, {"o_003BFCA0", &o_003BFCA0}, {"o_003C2A52", &o_003C2A52}};
+        {FORZA_EXPORT_STRING_LOOKUP, &FORZA_ORIG_STRING_LOOKUP},
+        {FORZA_EXPORT_HUMAN_CONTROLS, &FORZA_ORIG_HUMAN_CONTROLS}, {FORZA_EXPORT_UI_SWITCH, &FORZA_ORIG_UI_SWITCH},
+        {FORZA_EXPORT_CAR_DRIVERS, &FORZA_ORIG_CAR_DRIVERS}, {FORZA_EXPORT_MAIN_MENU, &FORZA_ORIG_MAIN_MENU},
+        {FORZA_EXPORT_BINK_OPEN, &FORZA_ORIG_BINK_OPEN}, {FORZA_EXPORT_BINK_COPY, &FORZA_ORIG_BINK_COPY},
+        {FORZA_EXPORT_LOCK_2D_SURFACE, &FORZA_ORIG_LOCK_2D_SURFACE}, {FORZA_EXPORT_DMA_CREATE, &FORZA_ORIG_DMA_CREATE}};
     char path[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
     char *slash = n ? strrchr(path, '\\') : NULL;
@@ -32,11 +36,16 @@ void game_load(void) {
     const uint32_t *count = (const uint32_t *)GetProcAddress(dll, "g_func_count");
     uint8_t **mem = (uint8_t **)GetProcAddress(dll, "g_mem");
     g_func_table = (const FuncEntry *)GetProcAddress(dll, "g_func_table");
-    int ok = count && mem && g_func_table;
-    for (size_t i = 0; ok && i < sizeof origs / sizeof origs[0]; i++) ok = (*origs[i].fn = (GuestFn)GetProcAddress(dll, origs[i].name)) != NULL;
-    if (!ok) {
+    if (!count || !mem || !g_func_table) {
         fprintf(stderr, "%s is from another version of the runtime: build the game again in the launcher\n", path);
         fatal_exit(1);
+    }
+    for (size_t i = 0; i < sizeof origs / sizeof origs[0]; i++) {
+        *origs[i].fn = (GuestFn)GetProcAddress(dll, origs[i].name);
+        if (!*origs[i].fn) {
+            fprintf(stderr, "%s is missing required game export %s; rebuild the game for this XBE\n", path, origs[i].name);
+            fatal_exit(1);
+        }
     }
     g_func_count = *count;
     *mem = g_mem;

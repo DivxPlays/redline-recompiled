@@ -16,6 +16,7 @@ Usage: python tools/build.py              the game (build/redline.exe and build/
 import concurrent.futures
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,8 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROFILE = None
+PROFILE_ID = None
 VSWHERE = os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe")
 # 4101/4102 unused locals/labels, 4244/4146 narrowing and unsigned negation are inherent to lifted code
 CFLAGS = ["/nologo", "/c", "/MP", "/O2", "/W3", "/wd4101", "/wd4102", "/wd4244", "/wd4146", "/wd4100",
@@ -126,11 +129,13 @@ def exports():
     waiter count, and every hle_ function the lifter calls in place of a game function."""
     names = ["x86_call_indirect", "x86_unimpl", "trace_enter", "x86_fault", "x86_ld80", "x86_st80", "x86_rdtsc",
              "x86_out", "x86_in", "x86_cpuid", "mmio_read", "mmio_write", "gil_yield", "g_gil_waiters DATA"]
-    for line in open("runtime/hle.txt"):  # the lifter's list: `Name` or `0xVA Name`, # comments
+    hle_path = f"runtime/profiles/{PROFILE}/hle.txt"
+    for line in open(hle_path):  # the selected XBE's HLE list: `Name` or `0xVA Name`, # comments
         if line.split("#")[0].split():
             names.append("hle_" + line.split("#")[0].split()[-1])
     text = "EXPORTS\n" + "".join(f"    {n}\n" for n in names)
-    path = "build/redline.def"
+    path = f"build/{PROFILE}/redline.def"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     if not os.path.exists(path) or open(path).read() != text:
         open(path, "w").write(text)
     return path
@@ -153,17 +158,21 @@ def copy_dlls():
 def runtime(env):
     """build/redline.exe (the runtime, no game code) and build/redline.lib, its exports for the game DLL."""
     sdks()
+    obj_dir = f"build/runtime/{PROFILE}"
+    flags = [*CFLAGS, f"/DRECOMP_FORZA_PROFILE={PROFILE_ID}"]
     headers = glob.glob("runtime/*.h")
-    todo = stale(sorted(glob.glob("runtime/*.c")), "build/runtime", headers)
+    todo = stale(sorted(glob.glob("runtime/*.c")), obj_dir, headers)
     if todo:
-        run(["cl", *CFLAGS, "/Zi", "/Fobuild\\runtime\\", "/Fdbuild\\runtime\\", *todo], env)
+        os.makedirs(obj_dir, exist_ok=True)
+        run(["cl", *flags, "/Zi", f"/Fo{obj_dir}\\", f"/Fd{obj_dir}\\", *todo], env)
     cpp = sorted(glob.glob("runtime/*.cpp"))  # the parts the vendors' C++ headers need (dlss.cpp, fsr3.cpp)
-    todo = stale(cpp, "build/runtime", headers)
+    todo = stale(cpp, obj_dir, headers)
     if todo:
-        run(["cl", *CFLAGS, "/EHsc", "/Zi", "/Fobuild\\runtime\\", "/Fdbuild\\runtime\\", *todo], env)
+        os.makedirs(obj_dir, exist_ok=True)
+        run(["cl", *flags, "/EHsc", "/Zi", f"/Fo{obj_dir}\\", f"/Fd{obj_dir}\\", *todo], env)
     # a Windows program: no console window beside the game (its output goes to the launcher's log)
     run(["link", "/nologo", "/DEBUG", "/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup", "/out:build\\redline.exe",
-         f"/DEF:{exports()}", *glob.glob("build/runtime/*.obj"), "third_party/SDL3/lib/SDL3.lib",
+         f"/DEF:{exports()}", *glob.glob(f"{obj_dir}/*.obj"), "third_party/SDL3/lib/SDL3.lib",
          "third_party/dlss/lib/nvsdk_ngx_s.lib", icon(env)],
         env)
     copy_dlls()
@@ -173,14 +182,16 @@ def runtime(env):
 def game(env):
     """build/forza_recomp.dll: the lifted code in recomp/, importing the runtime's exports (build/redline.lib)."""
     recomp = sorted(glob.glob("recomp/*.c"))
-    todo = stale(recomp, "build/recomp", ["runtime/x86.h", "recomp/funcs.h"])  # all lifted code includes
+    obj_dir = f"build/recomp/{PROFILE}"
+    todo = stale(recomp, obj_dir, ["runtime/x86.h", "recomp/funcs.h"])  # all lifted code includes
     dll = "build/forza_recomp.dll"
     if todo:
         print(f"compiling {len(todo)} of {len(recomp)} recomp files")
         # /Zi: line info maps a host crash address back to the lifted line and its guest-address comment
-        run(["cl", *CFLAGS, "/DGAME_DLL", "/Zi", "/FS", "/Fobuild\\recomp\\", "/Fdbuild\\recomp\\", *todo], env)
+        os.makedirs(obj_dir, exist_ok=True)
+        run(["cl", *CFLAGS, "/DGAME_DLL", "/Zi", "/FS", f"/Fo{obj_dir}\\", f"/Fd{obj_dir}\\", *todo], env)
     if todo or not os.path.exists(dll) or os.path.getmtime(dll) < os.path.getmtime("build/redline.lib"):
-        run(["link", "/nologo", "/DLL", "/DEBUG", f"/out:{dll}", *glob.glob("build/recomp/*.obj"),
+        run(["link", "/nologo", "/DLL", "/DEBUG", f"/out:{dll}", *glob.glob(f"{obj_dir}/*.obj"),
              "build/redline.lib"], env)
     print("built build\\forza_recomp.dll")
 
@@ -220,35 +231,37 @@ def zig_compile(sources, obj_dir, flags):
 def zig_runtime():
     """build/redline.exe and build/redline.lib with zig: no Visual Studio, and Windows' own C runtime"""
     sdks()
-    for d in ("build/zig/runtime", "build/zig/stubs"):
+    obj_dir = f"build/zig/{PROFILE}/runtime"
+    for d in (obj_dir, "build/zig/stubs"):
         os.makedirs(d, exist_ok=True)
-    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("runtime/*.cpp")), "build/zig/runtime",
+    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("runtime/*.cpp")), obj_dir,
                  glob.glob("runtime/*.h"), ".o")
     if todo:
-        zig_compile(todo, "build/zig/runtime", [])
+        zig_compile(todo, obj_dir, [f"-DRECOMP_FORZA_PROFILE={PROFILE_ID}"])
     for lib in NGX_DEFAULTLIBS:  # empty: what NGX takes from them is in msvc_shim.c
         if not os.path.exists(f"build/zig/stubs/{lib}"):
             zig(["ar", "rcs", f"build/zig/stubs/{lib}"])
-    zig(["c++", "-target", "x86_64-windows-gnu", "-g", "-o", "build/redline.exe", *sorted(glob.glob("build/zig/runtime/*.o")),
+    zig(["c++", "-target", "x86_64-windows-gnu", "-g", "-o", "build/redline.exe", *sorted(glob.glob(f"{obj_dir}/*.o")),
          exports(), "launcher/redline.rc", "third_party/SDL3/lib/SDL3.lib", "third_party/dlss/lib/nvsdk_ngx_s.lib",
          "-Lbuild/zig/stubs", *ZIG_LIBS, "-Wl,--subsystem,windows"])
-    zig(["dlltool", "-d", "build/redline.def", "-l", "build/redline.lib", "-D", "redline.exe", "-m", "i386:x86-64"])
+    zig(["dlltool", "-d", exports(), "-l", "build/redline.lib", "-D", "redline.exe", "-m", "i386:x86-64"])
     copy_dlls()
     print("built build\\redline.exe")
 
 
 def zig_game():
     """build/forza_recomp.dll with zig"""
-    os.makedirs("build/zig/recomp", exist_ok=True)
+    obj_dir = f"build/zig/{PROFILE}/recomp"
+    os.makedirs(obj_dir, exist_ok=True)
     recomp = sorted(glob.glob("recomp/*.c"))
-    todo = stale(recomp, "build/zig/recomp", ["runtime/x86.h", "recomp/funcs.h"], ".o")
+    todo = stale(recomp, obj_dir, ["runtime/x86.h", "recomp/funcs.h"], ".o")
     dll = "build/forza_recomp.dll"
     if todo:
         print(f"compiling {len(todo)} of {len(recomp)} recomp files, {jobs()} at a time")
-        zig_compile(todo, "build/zig/recomp", ["-DGAME_DLL"])
+        zig_compile(todo, obj_dir, ["-DGAME_DLL"])
     if todo or not os.path.exists(dll) or os.path.getmtime(dll) < os.path.getmtime("build/redline.lib"):
         zig(["cc", "-target", "x86_64-windows-gnu", "-shared", "-g", "-o", dll,
-             *sorted(glob.glob("build/zig/recomp/*.o")), "build/redline.lib"])
+             *sorted(glob.glob(f"{obj_dir}/*.o")), "build/redline.lib"])
     print("built build\\forza_recomp.dll")
 
 
@@ -257,11 +270,44 @@ def stamp():
     (an update changes the game too, #25)."""
     v = re.search(r'RECOMP_VERSION "([^"]+)"', open("runtime/version.h").read()).group(1)
     with open("build/built_version.txt", "w") as f:
-        f.write(v)
+        f.write(f"{v}\n{PROFILE}\n")
+
+
+def select_profile():
+    """Select the guest address set by exact XBE SHA-1, or honor an explicit build profile."""
+    global PROFILE, PROFILE_ID
+    args = sys.argv[1:]
+    xbe = "game/Forza.xbe" if os.path.exists("game/Forza.xbe") else "game/default.xbe"
+    detected = None
+    if os.path.exists(xbe):
+        digest = hashlib.sha1(open(xbe, "rb").read()).hexdigest()
+        header = open("runtime/forza_addresses.h").read()
+        hashes = {name.lower(): re.search(rf'#define FORZA_SHA1_{name} "([0-9a-f]+)"', header).group(1)
+                  for name in ("USA", "WORLD")}
+        detected = next((name for name, value in hashes.items() if digest == value), None)
+        if not detected:
+            sys.exit(f"Unsupported Forza.xbe SHA-1 {digest}; select a supported disc in the launcher")
+    if "--profile" in args:
+        i = args.index("--profile")
+        if i + 1 >= len(args) or args[i + 1] not in ("usa", "world"):
+            sys.exit("--profile must be usa or world")
+        PROFILE = args[i + 1]
+    else:
+        if detected:
+            PROFILE = detected
+        elif "--runtime" in args:
+            PROFILE = "usa"  # runtime-only builds do not lift or run any game's code
+        else:
+            sys.exit("No Forza.xbe in game/. Build from the launcher or pass --profile usa|world")
+    PROFILE_ID = 1 if PROFILE == "usa" else 2
 
 
 def main():
     os.chdir(ROOT)
+    if "--launcher" in sys.argv:
+        launcher(msvc_env())
+        return
+    select_profile()
     if "--zig" in sys.argv:
         if not os.path.exists(ZIG):
             sys.exit(f"{ZIG} was not found: the launcher fetches it (Build)")
@@ -271,11 +317,6 @@ def main():
             stamp()
         return
     env = msvc_env()
-    if "--launcher" in sys.argv:
-        launcher(env)
-        return
-    for d in ("build/recomp", "build/runtime"):
-        os.makedirs(d, exist_ok=True)
     runtime(env)
     if "--runtime" not in sys.argv:
         game(env)

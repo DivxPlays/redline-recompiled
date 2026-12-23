@@ -46,9 +46,9 @@ builds the port from **your own copy** of the disc, on your PC.
 
 - **Windows 10 or 11, 64-bit**, and a graphics card with DirectX 11.1 (a dedicated card; integrated graphics run it
   at about 25 frames a second). DLSS needs an NVIDIA RTX card; FSR 3 runs on any DirectX 12 card.
-- **Your disc image of Forza Motorsport (USA) (Rev 1)**: an `.iso` file (an XISO or a full-disc dump), or a folder
-  with the disc's files (`Forza.xbe` and `media`). The launcher checks that it is this version; others are not
-  supported.
+- **Your disc image of Forza Motorsport (USA) (Rev 1) or World**: an `.iso` file (an XISO or a full-disc dump), or a
+  folder with the disc's files (`Forza.xbe` and `media`). The launcher detects the exact supported XBE and builds the
+  matching address profile. Other releases are not supported.
 - **Nothing to install.** The first build downloads its own tools (Python, the Capstone disassembler and the zig C
   compiler, about 95 MB, from their makers' sites) and NVIDIA's DLSS and AMD's FSR files, each checked against a known
   checksum. So it needs an internet connection the first time.
@@ -151,7 +151,8 @@ stops, open an issue with the launcher's log.
 </details>
 <details><summary><b>Which version of the game does it need?</b></summary>
 
-Forza Motorsport (USA) (Rev 1), as an `.iso` (an XISO or a full-disc dump) or a folder with `Forza.xbe` and `media`.
+Forza Motorsport (USA) (Rev 1) or World, as an `.iso` (an XISO or a full-disc dump) or a folder with `Forza.xbe` and
+`media`.
 The launcher checks your copy as soon as you choose it, and says what it is if it is another one.
 </details>
 <details><summary><b>Why does the first Build download things?</b></summary>

@@ -5,9 +5,10 @@
  * the pipeline NOTES.md describes, each step a command whose output fills the details log:
  *   first:     the build tools (g_tools: Python, capstone, zig), fetched and checked, into build\tools
  *   ISO only:  python tools\xiso_extract.py <iso> game
- *   always:    the game's Forza.xbe must be the one this port was made for (SHA-1 below)
- *   once:      python tools\find_functions.py, tools\oovpa_pp.py, tools\find_symbols.py (analysis\)
- *   always:    python tools\lift.py (recomp\), python tools\build.py --zig (build\redline.exe, the runtime, and
+ *   always:    the game's Forza.xbe must match a supported edition (USA Rev 1 or World)
+ *   once:      python tools\find_functions.py, tools\oovpa_pp.py, tools\find_symbols.py (analysis\<edition>\)
+ *   always:    python tools\lift.py (recomp\), python tools\build.py --zig --profile <edition> (build\redline.exe,
+ *              the runtime, and
  *              build\forza_recomp.dll, the game code it loads)
  * Make 4x textures (Ready page, once built) runs the same way: its tools (g_pack_tools: Real-ESRGAN, numpy, Pillow),
  * python tools\texextract.py (every texture on the disc into build\textures\dump) and tools\texpack.py (each
@@ -38,6 +39,7 @@
 #include <time.h>
 
 #include "../runtime/version.h"
+#include "../runtime/forza_addresses.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -52,7 +54,7 @@
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
 
-#define XBE_SHA1 "e60a968e7ea73a1065b87dc1120f0b02e2eb1b58" /* Forza Motorsport (USA) (Rev 1), Forza.xbe */
+enum { GAME_PROFILE_UNKNOWN, GAME_PROFILE_USA = FORZA_PROFILE_USA, GAME_PROFILE_WORLD = FORZA_PROFILE_WORLD };
 
 #define WM_LOG (WM_APP + 1)  /* lParam: malloc'd text to append */
 #define WM_DONE (WM_APP + 2) /* wParam: 1 built */
@@ -106,6 +108,11 @@ static const Tool g_pack_tools[] = {
 
 static HWND g_wnd, g_log;
 static char g_root[MAX_PATH], g_ini[MAX_PATH], g_rini[MAX_PATH], g_source[MAX_PATH];
+static int g_source_profile;
+
+static const char *profile_name(int profile) {
+    return profile == GAME_PROFILE_USA ? "usa" : profile == GAME_PROFILE_WORLD ? "world" : "";
+}
 static volatile LONG g_busy, g_cancel;
 static volatile HANDLE g_child; /* the step's job (its process tree), for Cancel */
 static int g_failed;            /* the last build stopped */
@@ -363,11 +370,12 @@ static int built_once(void) { /* a game build, of any version */
     return exists(dll) && g_source[0];
 }
 static int built(void) { /* a game build of this version (build.py's stamp): an update changes the game too (#25) */
-    char path[MAX_PATH], v[32] = "";
+    char path[MAX_PATH], v[32] = "", profile[16] = "";
     snprintf(path, sizeof path, "%s\\build\\built_version.txt", g_root);
     FILE *f = built_once() ? fopen(path, "rb") : NULL;
-    if (f) fgets(v, sizeof v, f), fclose(f);
-    return !strcmp(v, RECOMP_VERSION);
+    if (f) fgets(v, sizeof v, f), fgets(profile, sizeof profile, f), fclose(f);
+    v[strcspn(v, "\r\n")] = 0, profile[strcspn(profile, "\r\n")] = 0;
+    return !strcmp(v, RECOMP_VERSION) && !strcmp(profile, profile_name(g_source_profile));
 }
 
 /* run cmd (through cmd.exe) in the root folder, its output to the log; returns its exit code */
@@ -639,28 +647,32 @@ static int xbe_title(const char *path, char title[128], unsigned *version) {
  * (detail, maybe empty) and a one-line headline */
 static int disc_check(const char *dir, char *detail, size_t dn, char *head, size_t hn) {
     char xbe[MAX_PATH], hex[41], title[128];
-    unsigned version, want = 70; /* Forza Motorsport (USA) (Rev 1)'s Forza.xbe */
+    unsigned version;
     detail[0] = 0;
     snprintf(xbe, sizeof xbe, "%s\\Forza.xbe", dir);
-    if (sha1_file(xbe, hex) && !strcmp(hex, XBE_SHA1)) {
-        snprintf(head, hn, "\xE2\x9C\x93 the right disc");
-        return 1;
+    if (!exists(xbe)) snprintf(xbe, sizeof xbe, "%s\\default.xbe", dir);
+    if (sha1_file(xbe, hex)) {
+        int profile = !strcmp(hex, FORZA_SHA1_USA) ? GAME_PROFILE_USA :
+                      !strcmp(hex, FORZA_SHA1_WORLD) ? GAME_PROFILE_WORLD : GAME_PROFILE_UNKNOWN;
+        if (profile) {
+            g_source_profile = profile;
+            snprintf(head, hn, "\xE2\x9C\x93 supported disc: Forza Motorsport (%s)", profile_name(profile));
+            return 1;
+        }
     }
-    if (exists(xbe) && xbe_title(xbe, title, &version) && version != want) {
+    if (exists(xbe) && xbe_title(xbe, title, &version) && version != 70) {
         snprintf(detail, dn, "This disc's Forza.xbe is \"%s\" version %u (SHA-1 %s). The port is made for one exact disc, "
-                 "Forza Motorsport (USA) (Rev 1), whose Forza.xbe is version %u: other editions and releases have other "
-                 "code, which the port cannot translate. Redump names the right one \"Forza Motorsport (USA) "
-                 "(En,Ja,Fr,De,Es,It,Pt,Zh,Ko) (Rev 1)\".", title, version, hex, want);
-        snprintf(head, hn, "This is another release of Forza Motorsport (version %u): the port needs the USA disc, Rev 1 "
-                 "(version %u).", version, want);
+                 "Forza Motorsport USA Rev 1 or World (version 70). Other editions and releases have different code, "
+                 "which this build does not support.", title, version, hex);
+        snprintf(head, hn, "Unsupported Forza Motorsport release (version %u).", version);
     } else if (exists(xbe)) {
         snprintf(detail, dn, "This Forza.xbe (SHA-1 %s) is not another release's, yet not the right one's either: the "
                  "image may be damaged or modified. Make the image again from the disc, or try another copy.", hex);
-        snprintf(head, hn, "This Forza.xbe is damaged or modified: the port needs an unmodified Forza Motorsport (USA) (Rev 1).");
+        snprintf(head, hn, "This Forza.xbe is damaged or modified: choose an unmodified USA Rev 1 or World disc.");
     } else {
         snprintf(xbe, sizeof xbe, "%s\\default.xbe", dir);
         if (xbe_title(xbe, title, &version))
-            snprintf(head, hn, "This is \"%s\", not Forza Motorsport: the port needs Forza Motorsport (USA) (Rev 1).", title);
+            snprintf(head, hn, "This is \"%s\", not Forza Motorsport: choose USA Rev 1 or World.", title);
         else
             snprintf(head, hn, "No Forza.xbe here: choose the folder that holds the game's Forza.xbe and media folder.");
     }
@@ -718,6 +730,7 @@ static int iso_top_files(const char *iso, const char *dir, const char *const *na
 
 /* the chosen ISO or folder is the disc this port was made for: as disc_check */
 static int source_check(const char *src, char *detail, size_t dn, char *head, size_t hn) {
+    g_source_profile = GAME_PROFILE_UNKNOWN;
     if (!is_iso(src)) return disc_check(src, detail, dn, head, hn);
     static const char *const names[] = {"Forza.xbe", "default.xbe"};
     CreateDirectoryA("build", NULL);
@@ -726,7 +739,7 @@ static int source_check(const char *src, char *detail, size_t dn, char *head, si
     if (!iso_top_files(src, "build\\disc", names, 2))
         snprintf(head, hn, "This .iso is not an Xbox disc image, or cannot be read.");
     else if (!exists("build\\disc\\Forza.xbe") && !exists("build\\disc\\default.xbe"))
-        snprintf(head, hn, "This disc image has no Forza.xbe: it is not Forza Motorsport (USA) (Rev 1).");
+        snprintf(head, hn, "This disc image has no Forza.xbe: it is not Forza Motorsport USA Rev 1 or World.");
     else
         ok = disc_check("build\\disc", detail, dn, head, hn);
     DeleteFileA("build\\disc\\Forza.xbe"), DeleteFileA("build\\disc\\default.xbe"), RemoveDirectoryA("build\\disc");
@@ -738,7 +751,16 @@ static int unpacked(void) {
     char game[MAX_PATH], xbe[MAX_PATH], hex[41];
     game_dir(game);
     snprintf(xbe, sizeof xbe, "%s\\Forza.xbe", game);
-    return sha1_file(xbe, hex) && !strcmp(hex, XBE_SHA1);
+    if (!exists(xbe)) snprintf(xbe, sizeof xbe, "%s\\default.xbe", game);
+    if (!sha1_file(xbe, hex)) return 0;
+    int profile = !strcmp(hex, FORZA_SHA1_USA) ? GAME_PROFILE_USA :
+                  !strcmp(hex, FORZA_SHA1_WORLD) ? GAME_PROFILE_WORLD : GAME_PROFILE_UNKNOWN;
+    return profile && profile == g_source_profile;
+}
+
+static void game_xbe_path(const char *game, char *xbe, size_t n) {
+    snprintf(xbe, n, "%s\\Forza.xbe", game);
+    if (!exists(xbe)) snprintf(xbe, n, "%s\\default.xbe", game);
 }
 
 /* on choosing (and at the start): whether it is the right disc, at once, under the chosen path */
@@ -747,9 +769,17 @@ static int g_disc_bad;
 static void check_source(void) {
     char detail[1024], game[MAX_PATH];
     game_dir(game);
-    g_disc_note[0] = 0, g_disc_bad = 0;
-    if (g_source[0])
-        g_disc_bad = !source_check(unpacked() ? game : g_source, detail, sizeof detail, g_disc_note, sizeof g_disc_note);
+    g_disc_note[0] = 0, g_disc_bad = 0, g_source_profile = GAME_PROFILE_UNKNOWN;
+    if (g_source[0]) {
+        int source_available = !is_iso(g_source) || exists(g_source);
+        if (source_available) {
+            g_disc_bad = !source_check(g_source, detail, sizeof detail, g_disc_note, sizeof g_disc_note);
+        } else if (is_iso(g_source) && source_check(game, detail, sizeof detail, g_disc_note, sizeof g_disc_note)) {
+            g_disc_bad = 0; /* an extracted copy remains usable if the original ISO was moved away */
+        } else {
+            g_disc_bad = 1;
+        }
+    }
 }
 
 /* the build's check: what is wrong in the log, its headline last */
@@ -762,10 +792,11 @@ static int source_ok(const char *src) {
 
 static DWORD WINAPI build_thread(void *arg) {
     (void)arg;
-    char game[MAX_PATH], xbe[MAX_PATH], cmd[2048];
+    char game[MAX_PATH], xbe[MAX_PATH], cmd[2048], analysis[MAX_PATH], functions[MAX_PATH], symbols[MAX_PATH], hle[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA address_profile_time = {}, functions_time = {};
+    int rescan_functions;
     int ok = 0;
     game_dir(game);
-    snprintf(xbe, sizeof xbe, "%s\\Forza.xbe", game);
     step(0);
     /* the disc first: a wrong one stops in seconds, before the tools' 95 MB and the disc's 3.6 GB (an ISO unpacked
      * before is checked in game\, as the image may be gone) */
@@ -780,25 +811,34 @@ static DWORD WINAPI build_thread(void *arg) {
     }
     step(2);
     if (!source_ok(game)) goto done; /* what was unpacked */
-    post_log("Forza.xbe is Forza Motorsport (USA) (Rev 1).\r\n");
+    game_xbe_path(game, xbe, sizeof xbe);
+    post_log("Forza.xbe is Forza Motorsport (%s).\r\n", profile_name(g_source_profile));
     step(3);
-    CreateDirectoryA("analysis", NULL);
-    if (!exists("analysis\\Forza.functions.json")) {
-        snprintf(cmd, sizeof cmd, "%s tools\\find_functions.py \"%s\" analysis\\Forza.functions.json", PYTHON, xbe);
+    snprintf(analysis, sizeof analysis, "analysis\\%s", profile_name(g_source_profile));
+    CreateDirectoryA("analysis", NULL), CreateDirectoryA(analysis, NULL);
+    snprintf(functions, sizeof functions, "%s\\Forza.functions.json", analysis);
+    snprintf(symbols, sizeof symbols, "%s\\Forza.symbols.json", analysis);
+    snprintf(hle, sizeof hle, "runtime\\profiles\\%s\\hle.txt", profile_name(g_source_profile));
+    rescan_functions = !GetFileAttributesExA("runtime\\forza_addresses.h", GetFileExInfoStandard,
+                                              &address_profile_time) ||
+                       !GetFileAttributesExA(functions, GetFileExInfoStandard, &functions_time) ||
+                       CompareFileTime(&address_profile_time.ftLastWriteTime, &functions_time.ftLastWriteTime) > 0;
+    if (rescan_functions) {
+        snprintf(cmd, sizeof cmd, "%s tools\\find_functions.py \"%s\" \"%s\"", PYTHON, xbe, functions);
         if (run(cmd)) goto done;
     }
-    if (!exists("analysis\\Forza.symbols.json")) {
+    if (!exists(symbols)) {
         if (run(PYTHON " tools\\oovpa_pp.py")) goto done;
         snprintf(cmd, sizeof cmd, "%s tools\\find_symbols.py \"%s\" build\\oovpa third_party\\nxdk\\xboxkrnl.exe.def "
-                 "analysis\\Forza.symbols.json", PYTHON, xbe);
+                 "\"%s\"", PYTHON, xbe, symbols);
         if (run(cmd)) goto done;
     }
     step(4);
-    snprintf(cmd, sizeof cmd, "%s tools\\lift.py \"%s\" analysis\\Forza.functions.json recomp --hle runtime\\hle.txt "
-             "--symbols analysis\\Forza.symbols.json", PYTHON, xbe);
+    snprintf(cmd, sizeof cmd, "%s tools\\lift.py \"%s\" \"%s\" recomp --hle \"%s\" --symbols \"%s\"",
+             PYTHON, xbe, functions, hle, symbols);
     if (run(cmd)) goto done;
     step(5);
-    snprintf(cmd, sizeof cmd, "%s tools\\build.py --zig", PYTHON);
+    snprintf(cmd, sizeof cmd, "%s tools\\build.py --zig --profile %s", PYTHON, profile_name(g_source_profile));
     if (run(cmd)) goto done;
     post_log("\r\nDone: press Play.\r\n");
     ok = 1;
@@ -864,7 +904,7 @@ static void cancel_build(void) {
 /* a dropped or chosen ISO or folder; returns 0 (and says why) when it is neither */
 static int set_source(const char *path) {
     char xbe[MAX_PATH];
-    snprintf(xbe, sizeof xbe, "%s\\Forza.xbe", path);
+    game_xbe_path(path, xbe, sizeof xbe);
     if (!is_iso(path) && !exists(xbe)) {
         MessageBoxA(g_wnd, "That is neither a disc image (.iso) nor a folder holding the game's Forza.xbe.", RECOMP_NAME,
                     MB_ICONWARNING);
