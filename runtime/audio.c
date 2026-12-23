@@ -20,6 +20,35 @@ static const GUID g_clsid_enumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D,
 static const GUID g_iid_enumerator = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
 static const GUID g_iid_client = {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
 static const GUID g_iid_render = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}};
+static const GUID g_iid_notif = {0x7991EEC9, 0x7E89, 0x4D85, {0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0}};
+
+static volatile LONG g_default_changed = 0;
+static HANDLE g_audio_ev = NULL;
+
+static HRESULT STDMETHODCALLTYPE notif_qi(IMMNotificationClient *This, REFIID riid, void **ppv) {
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &g_iid_notif)) {
+        *ppv = This;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE notif_addref(IMMNotificationClient *This) { return 1; }
+static ULONG STDMETHODCALLTYPE notif_release(IMMNotificationClient *This) { return 1; }
+static HRESULT STDMETHODCALLTYPE notif_state(IMMNotificationClient *This, LPCWSTR id, DWORD state) { return S_OK; }
+static HRESULT STDMETHODCALLTYPE notif_added(IMMNotificationClient *This, LPCWSTR id) { return S_OK; }
+static HRESULT STDMETHODCALLTYPE notif_removed(IMMNotificationClient *This, LPCWSTR id) { return S_OK; }
+static HRESULT STDMETHODCALLTYPE notif_default(IMMNotificationClient *This, EDataFlow flow, ERole role, LPCWSTR id) {
+    if (flow == eRender && role == eConsole) {
+        InterlockedExchange(&g_default_changed, 1);
+        if (g_audio_ev) SetEvent(g_audio_ev);
+    }
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE notif_prop(IMMNotificationClient *This, LPCWSTR id, const PROPERTYKEY key) { return S_OK; }
+static IMMNotificationClientVtbl g_notif_vtbl = {notif_qi, notif_addref, notif_release, notif_state,
+                                                 notif_added, notif_removed, notif_default, notif_prop};
+static IMMNotificationClient g_notif = {&g_notif_vtbl};
 
 static void (*g_mix)(float *out, uint32_t frames, int channels);
 static int g_mixed = 2, g_device = 2; /* channels mixed (2 or 6) and sent to the device (2, 6 or 8) */
@@ -117,41 +146,23 @@ static void pull(float *buf, uint32_t frames) {
         }
 }
 
-/* no device: mix into scratch at the rate wall time advances */
-static void run_timer(void) {
-    static float scratch[8 * 4800];
-    LARGE_INTEGER f, t0, t;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&t0);
-    for (uint64_t done = 0;;) {
-        Sleep(10);
-        QueryPerformanceCounter(&t);
-        uint64_t due = (uint64_t)(t.QuadPart - t0.QuadPart) * AUDIO_RATE / f.QuadPart;
-        while (done < due) {
-            uint32_t n = due - done > 4800 ? 4800 : (uint32_t)(due - done);
-            pull(scratch, n);
-            done += n;
-        }
-    }
+/* no device: mix into scratch at the rate wall time advances, retrying device open periodically */
+static void close_device(IMMDevice **dev, IAudioClient **ac, IAudioRenderClient **rc) {
+    if (*rc) { IAudioRenderClient_Release(*rc); *rc = NULL; }
+    if (*ac) { IAudioClient_Stop(*ac); IAudioClient_Release(*ac); *ac = NULL; }
+    if (*dev) { IMMDevice_Release(*dev); *dev = NULL; }
+    g_mixed = g_device = 2;
 }
 
-static DWORD WINAPI audio_thread(void *p) {
-    thread_name("audio");
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    IMMDeviceEnumerator *en = NULL;
-    IMMDevice *dev = NULL;
-    IAudioClient *ac = NULL;
-    IAudioRenderClient *rc = NULL;
-    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
-    UINT32 size = 0;
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (SUCCEEDED(hr)) hr = CoCreateInstance(&g_clsid_enumerator, NULL, CLSCTX_ALL, &g_iid_enumerator, (void **)&en);
-    if (SUCCEEDED(hr)) hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev);
-    if (SUCCEEDED(hr)) hr = IMMDevice_Activate(dev, &g_iid_client, CLSCTX_ALL, NULL, (void **)&ac);
+static HRESULT open_device(IMMDeviceEnumerator *en, HANDLE ev, IMMDevice **dev, IAudioClient **ac,
+                           IAudioRenderClient **rc, UINT32 *size) {
+    g_mixed = g_device = 2;
+    HRESULT hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, dev);
+    if (SUCCEEDED(hr)) hr = IMMDevice_Activate(*dev, &g_iid_client, CLSCTX_ALL, NULL, (void **)ac);
     WAVEFORMATEX *mixf = NULL; /* the device's own channel count decides surround; SPEAKERS=6 forces 5.1 (testing:
                                 * Windows folds it down for a stereo device) */
     int speakers = cfg_get("SPEAKERS", "speakers", 0);
-    if (SUCCEEDED(hr) && SUCCEEDED(IAudioClient_GetMixFormat(ac, &mixf)) && mixf) {
+    if (SUCCEEDED(hr) && SUCCEEDED(IAudioClient_GetMixFormat(*ac, &mixf)) && mixf) {
         if ((speakers == 0 && mixf->nChannels >= 6) || speakers == 6) g_mixed = 6, g_device = mixf->nChannels >= 8 && speakers == 0 ? 8 : 6;
         CoTaskMemFree(mixf);
     }
@@ -163,28 +174,114 @@ static DWORD WINAPI audio_thread(void *p) {
     wf.SubFormat = float_sub;
     /* 40 ms of buffering; the engine converts our 48 kHz float to the device's mix format */
     if (SUCCEEDED(hr))
-        hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED,
+        hr = IAudioClient_Initialize(*ac, AUDCLNT_SHAREMODE_SHARED,
                                      AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                          AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                                      400000, 0, (WAVEFORMATEX *)&wf, NULL);
-    if (SUCCEEDED(hr)) hr = IAudioClient_SetEventHandle(ac, ev);
-    if (SUCCEEDED(hr)) hr = IAudioClient_GetBufferSize(ac, &size);
-    if (SUCCEEDED(hr)) hr = IAudioClient_GetService(ac, &g_iid_render, (void **)&rc);
-    if (SUCCEEDED(hr)) hr = IAudioClient_Start(ac);
-    if (FAILED(hr)) {
-        fprintf(stderr, "[audio] no output device (%08lX): mixing silently\n", (unsigned long)hr);
-        g_mixed = g_device = 2;
-        run_timer();
+    if (SUCCEEDED(hr)) {
+        ResetEvent(ev);
+        hr = IAudioClient_SetEventHandle(*ac, ev);
     }
-    fprintf(stderr, "[audio] WASAPI %u Hz, %d channels, %u-frame buffer\n", AUDIO_RATE, g_device, size);
+    if (SUCCEEDED(hr)) hr = IAudioClient_GetBufferSize(*ac, size);
+    if (SUCCEEDED(hr)) hr = IAudioClient_GetService(*ac, &g_iid_render, (void **)rc);
+    if (SUCCEEDED(hr)) hr = IAudioClient_Start(*ac);
+    if (FAILED(hr)) {
+        close_device(dev, ac, rc);
+        return hr;
+    }
+    fprintf(stderr, "[audio] WASAPI %u Hz, %d channels, %u-frame buffer\n", AUDIO_RATE, g_device, *size);
+    return S_OK;
+}
+
+static DWORD WINAPI audio_thread(void *p) {
+    thread_name("audio");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    IAudioClient *ac = NULL;
+    IAudioRenderClient *rc = NULL;
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    g_audio_ev = ev;
+    UINT32 size = 0;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) hr = CoCreateInstance(&g_clsid_enumerator, NULL, CLSCTX_ALL, &g_iid_enumerator, (void **)&en);
+    if (SUCCEEDED(hr)) {
+        IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, &g_notif);
+        hr = open_device(en, ev, &dev, &ac, &rc, &size);
+        if (FAILED(hr)) fprintf(stderr, "[audio] no output device (%08lX): mixing silently\n", (unsigned long)hr);
+    } else {
+        fprintf(stderr, "[audio] COM/enumerator init failed (%08lX): mixing silently\n", (unsigned long)hr);
+    }
+
+    static float scratch[8 * 4800];
+    LARGE_INTEGER freq, t0, t;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    uint64_t done = 0;
+    ULONGLONG next_retry = GetTickCount64() + 1000;
+
     for (;;) {
+        if (InterlockedExchange(&g_default_changed, 0)) {
+            if (ac) {
+                fprintf(stderr, "[audio] default output device changed: switching\n");
+                close_device(&dev, &ac, &rc);
+                QueryPerformanceCounter(&t0);
+                done = 0;
+            }
+            next_retry = GetTickCount64() + 1000;
+            if (en) open_device(en, ev, &dev, &ac, &rc, &size);
+            continue;
+        }
+        if (!ac) {
+            Sleep(10);
+            QueryPerformanceCounter(&t);
+            uint64_t due = (uint64_t)(t.QuadPart - t0.QuadPart) * AUDIO_RATE / freq.QuadPart;
+            while (done < due) {
+                uint32_t n = due - done > 4800 ? 4800 : (uint32_t)(due - done);
+                pull(scratch, n);
+                done += n;
+            }
+            if (en && GetTickCount64() >= next_retry) {
+                next_retry = GetTickCount64() + 1000;
+                open_device(en, ev, &dev, &ac, &rc, &size);
+            }
+            continue;
+        }
+
         WaitForSingleObject(ev, 100);
         UINT32 pad;
         BYTE *buf;
-        if (FAILED(IAudioClient_GetCurrentPadding(ac, &pad)) || pad >= size) continue;
-        if (FAILED(IAudioRenderClient_GetBuffer(rc, size - pad, &buf))) continue;
+        hr = IAudioClient_GetCurrentPadding(ac, &pad);
+        if (FAILED(hr)) {
+            fprintf(stderr, "[audio] device lost (%08lX): recapturing\n", (unsigned long)hr);
+            close_device(&dev, &ac, &rc);
+            QueryPerformanceCounter(&t0);
+            done = 0;
+            next_retry = GetTickCount64() + 1000;
+            open_device(en, ev, &dev, &ac, &rc, &size);
+            continue;
+        }
+        if (pad >= size) continue;
+        hr = IAudioRenderClient_GetBuffer(rc, size - pad, &buf);
+        if (FAILED(hr)) {
+            fprintf(stderr, "[audio] device lost (%08lX): recapturing\n", (unsigned long)hr);
+            close_device(&dev, &ac, &rc);
+            QueryPerformanceCounter(&t0);
+            done = 0;
+            next_retry = GetTickCount64() + 1000;
+            open_device(en, ev, &dev, &ac, &rc, &size);
+            continue;
+        }
         pull((float *)buf, size - pad);
-        IAudioRenderClient_ReleaseBuffer(rc, size - pad, 0);
+        hr = IAudioRenderClient_ReleaseBuffer(rc, size - pad, 0);
+        if (FAILED(hr)) {
+            fprintf(stderr, "[audio] device lost (%08lX): recapturing\n", (unsigned long)hr);
+            close_device(&dev, &ac, &rc);
+            QueryPerformanceCounter(&t0);
+            done = 0;
+            next_retry = GetTickCount64() + 1000;
+            open_device(en, ev, &dev, &ac, &rc, &size);
+        }
     }
 }
 
