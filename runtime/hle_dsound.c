@@ -164,11 +164,17 @@ static void fetch(Voice *v, uint32_t data, uint32_t n, float *l, float *r) {
 static float dist3d(const Voice *v, float d) {
     float g;
     float lo = v->min_dist, hi = v->max_dist > lo ? v->max_dist : lo;
-    if (v->ncurve) { /* the points sit evenly up to the maximum distance, after an implied 1 at the minimum */
+    if (v->ncurve > 1) { /* multi-point curve: points sit evenly up to max distance, after an implied 1 at min */
         float t = d <= lo ? 0 : d >= hi ? 1 : (d - lo) / (hi - lo), x = t * v->ncurve;
         int i = (int)x;
         if (i >= v->ncurve) g = v->curve[v->ncurve - 1];
         else g = (i ? v->curve[i - 1] : 1) + (v->curve[i] - (i ? v->curve[i - 1] : 1)) * (x - i);
+    } else if (v->ncurve == 1 && hi > lo) {
+        /* 1-point rolloff curve: shifted 1/d (+3 m) so chase-cam front/back distance asymmetry is gentler */
+        float clamped = d < lo ? lo : d > hi ? hi : d;
+        float le = lo + 3.0f, he = hi + 3.0f, de = clamped + 3.0f;
+        float inv = (le / de - le / he) / (1.0f - le / he);
+        g = v->curve[0] + (1.0f - v->curve[0]) * powf(inv, 1.25f);
     } else {
         g = lo / (d < lo ? lo : d > hi ? hi : d);
     }
@@ -353,7 +359,13 @@ static void emit(Voice *v, float *out, float l, float r, const Gains *G, float g
 static void mix_buffer_hq(Voice *v, float *out, uint32_t frames, int channels, const Gains *G, float a, float *send,
                           uint32_t data, uint32_t end, uint32_t lstart, uint32_t lend);
 
-static void mix_buffer(Voice *v, float *out, uint32_t frames, int channels, float *send) {
+static int is_voice_3d(const Voice *v) {
+    for (int depth = 0; v && depth < 5; depth++, v = v->out ? voice(v->out) : NULL)
+        if (v->is3d && v->mode3d != 2) return 1;
+    return 0;
+}
+
+static void mix_buffer(Voice *v, float *out, uint32_t frames, int channels, float *send, float scale3d) {
     uint32_t data = M32(v->obj + O_DATA), size = M32(v->obj + O_SIZE), skip = v->region_start < size ? v->region_start : 0;
     uint32_t avail = size - skip, end = to_frames(v, v->region_len && v->region_len < avail ? v->region_len : avail);
     if (!data || !end) { /* mixin buffers carry no data of their own */
@@ -368,6 +380,10 @@ static void mix_buffer(Voice *v, float *out, uint32_t frames, int channels, floa
     float a = hf_gain(hf_loss(v));
     Gains G;
     gains(v, channels, &G);
+    if (scale3d < 1.0f && is_voice_3d(v)) {
+        for (int k = 0; k < G.n; k++) G.g[k] *= scale3d;
+        G.send *= scale3d;
+    }
     if (fx_enabled() && dt < 16) {
         mix_buffer_hq(v, out, frames, channels, &G, a, send, data, end, lstart, lend);
         return;
@@ -411,7 +427,10 @@ static void mix_buffer_hq(Voice *v, float *out, uint32_t frames, int channels, c
         long base = (long)v->pos - (FX_TAPS / 2 - 1), count = (long)(v->pos + chunk * dt) - base + FX_TAPS + 1;
         for (long k = 0; k < count; k++) {
             long idx = base + k;
-            if (v->looping && idx >= (long)lend) idx = lstart + (idx - lstart) % (lend - lstart);
+            if (v->looping && lend > lstart) {
+                if (idx < (long)lstart && v->pos >= lstart) idx = (long)lend - 1 - ((long)lstart - 1 - idx) % (long)(lend - lstart);
+                else if (idx >= (long)lend) idx = (long)lstart + (idx - (long)lstart) % (long)(lend - lstart);
+            }
             if (idx < 0 || (!v->looping && idx >= (long)end)) src[2 * k] = src[2 * k + 1] = 0;
             else fetch(v, data, (uint32_t)idx, &src[2 * k], &src[2 * k + 1]);
         }
@@ -491,11 +510,25 @@ static void mix_part(float *out, uint32_t frames, int channels) {
     memset(out, 0, (size_t)frames * channels * sizeof *out);
     if (fx) memset(sends, 0, frames * 2 * sizeof *sends);
     EnterCriticalSection(&g_lock);
+    /* Prevent multiple simultaneous 3D voices (e.g. a pack of cars) from summing louder than one loud car. */
+    float power3d = 0;
+    for (int i = 0; i < MAX_VOICES; i++) {
+        const Voice *v = &g_voices[i];
+        if (!v->obj || v->paused || v->kind == K_STREAM || !v->playing || !is_voice_3d(v)) continue;
+        Gains G;
+        gains(v, channels, &G);
+        float sum = 0;
+        for (int k = 0; k < G.n; k++) sum += G.g[k] * G.g[k];
+        power3d += sum * 0.5f;
+    }
+    float rms3d = sqrtf(power3d), target3d = rms3d > 0.65f ? 0.65f / rms3d : 1.0f;
+    static float s_scale3d = 1.0f;
+    s_scale3d += (target3d - s_scale3d) * (1.0f - expf(-(float)frames / (0.03f * AUDIO_RATE)));
     for (int i = 0; i < MAX_VOICES; i++) {
         Voice *v = &g_voices[i];
         if (!v->obj || v->paused) continue;
         if (v->kind == K_STREAM) mix_stream(v, out, frames, channels, fx ? sends : NULL);
-        else if (v->playing) mix_buffer(v, out, frames, channels, fx ? sends : NULL);
+        else if (v->playing) mix_buffer(v, out, frames, channels, fx ? sends : NULL, s_scale3d);
     }
     { /* creating build/voices.now prints the five loudest voices every 250 ms for 10 s */
         static ULONGLONG until, next, check;
@@ -574,7 +607,7 @@ static void mixer_selftest(void) {
     gain(&v, &l, &r);
     v.pos3d[0] = 2, v.pos3d[2] = 0;
     gain(&v, &l2, &r2);
-    /* a one-point curve fades from 1 at the minimum distance to its point at the maximum: halfway, half */
+    /* a one-point curve uses shifted 1/d rolloff (+3 m, ^1.25): min=1, max=3, d=2 -> ((4/5 - 4/6)/(1 - 4/6))^1.25 = 0.3181 */
     voice_init(&w, 0, K_BUFFER);
     w.is3d = 1, w.max_dist = 3, w.pos3d[2] = 2, w.ncurve = 1, w.curve[0] = 0;
     float l3, r3;
@@ -610,7 +643,7 @@ static void mixer_selftest(void) {
         }
     double h = peak_hi;
     if (fabsf(l - 0.5f) > 1e-3f || fabsf(r - 0.5f) > 1e-3f || l2 > 1e-3f || fabsf(r2 - 0.70710678f) > 1e-3f ||
-        fabsf(l3 - 0.5f) > 1e-3f || fabsf(l4 - 1) > 1e-3f || fabsf(r4 - 1) > 1e-3f || l5 > 1e-3f || r5 > 1e-3f ||
+        fabsf(l3 - 0.3181f) > 1e-3f || fabsf(l4 - 1) > 1e-3f || fabsf(r4 - 1) > 1e-3f || l5 > 1e-3f || r5 > 1e-3f ||
         fabsf(l6 - 0.354f) > 1e-3f || fabs(dop - 1 / 1.1) > 1e-3 || fabs(h - 0.5012) > 0.02 || fabsf(peak_lo - 1) > 0.02f || hf_gain(0) != 1) {
         fprintf(stderr, "runtime: mixer self-test failed (%g %g %g %g %g %g %g %g %g cone %g doppler %g shelf %g)\n", l,
                 r, l2, r2, l3, l4, r4, l5, r5, l6, dop, h);
