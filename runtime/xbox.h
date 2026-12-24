@@ -43,13 +43,22 @@ extern const KImpl g_crypto_impls[]; /* crypto.c */
 void crypto_selftest(void);
 void mmx_selftest(void);
 
+enum {
+    GUEST_ALLOC_OTHER, GUEST_ALLOC_VIRTUAL, GUEST_ALLOC_CONTIGUOUS, GUEST_ALLOC_SYSTEM, GUEST_ALLOC_KERNEL_STACK,
+    GUEST_ALLOC_GPU, GUEST_ALLOC_POOL, GUEST_ALLOC_THREAD_STACK, GUEST_ALLOC_THREAD_TLS, GUEST_ALLOC_FIBER_STACK,
+    GUEST_ALLOC_KIND_COUNT
+};
 uint32_t guest_alloc(uint32_t size, uint32_t align);
+uint32_t guest_alloc_kind(uint32_t size, uint32_t align, unsigned kind);
+uint32_t guest_alloc_virtual(uint32_t size, uint32_t page_size, int top_down, int zero);
 uint32_t guest_free(uint32_t va);       /* returns the freed block's size, 0 if va is not a block */
 uint32_t guest_block_size(uint32_t va); /* 0 if va is not a block */
 void guest_alloc_selftest(void);
 uint32_t kernel_alloc(uint32_t size);
 uint32_t guest_heap_top(void);
 void guest_heap_stats(uint32_t *live, uint32_t *top, uint32_t *free_bytes, uint32_t *largest);
+void guest_heap_log(void);
+void guest_heap_dump(void); /* full guest heap map; caller holds the guest lock */
 void kernel_init(void);
 void game_load(void); /* runtime.c: the lifted game code (forza_recomp.dll), once g_mem is reserved */
 void kernel_call(X86Ctx *c, uint32_t ordinal);
