@@ -23,7 +23,6 @@ static void ret(X86Ctx *c, uint32_t value, int n) {
     c->esp += 4 + 4 * n;
 }
 
-#define DEVICE_TYPE_GAMEPAD 0x47D53Cu /* &XDEVICE_TYPE_GAMEPAD in this XBE: the only type XInputOpen gets */
 #define HANDLE_BASE 0xC0DE0000u        /* XInputOpen handle = HANDLE_BASE | port */
 #define ERROR_DEVICE_NOT_CONNECTED_ 1167
 
@@ -195,11 +194,12 @@ static const Binding g_bind[] = {
 #define NBIND (int)(sizeof g_bind / sizeof g_bind[0])
 
 /* The driving keys press what the game's controller layout (Options > Controller Options) has for their action, so
- * E-BRAKE, GEAR UP and the rest do that in every layout; g_bind's are the Default Layout's. The game keeps a record
- * per controller at 0x51C0D4 + 12 * n {?, layout, vibration}; the keyboard is controller 1. Its 7 layouts, as their
+ * E-BRAKE, GEAR UP and the rest do that in every layout; g_bind's are the Default Layout's. The World game keeps a
+ * record per controller at FORZA_CONTROLLER_LAYOUT - 4 + 12 * n {?, layout, vibration}; the keyboard is controller 1.
+ * Its 7 layouts, as their
  * diagrams show them: Default, Shift on Triggers, Accel on Thumbstick, Shift on Thumbstick, Shift on A/B Buttons,
  * MadCatz Wheel, Speedster Wheel. */
-#define LAYOUT 0x51C0D8u
+#define LAYOUT FORZA_CONTROLLER_LAYOUT /* per-controller layout field */
 static const uint8_t g_layout_bind[] = {0, 1, 4, 5, 6, 8, 9}; /* accelerate, brake, e-brake, gear up, gear down,
                                                                  * look left, look right */
 static const uint8_t g_layout[7][7] = {
@@ -656,14 +656,15 @@ void hle_XInitDevices(X86Ctx *c) {
 
 /* XGetDevices(DeviceType): bitmask of ports with that device */
 void hle_XGetDevices(X86Ctx *c) {
-    uint32_t mask = ARG(0) == DEVICE_TYPE_GAMEPAD ? (g_reported = connected_ports()) : 0;
+    if (ktrace_input()) fprintf(stderr, "[xinput] XGetDevices type=%08X expected=%08X\n", ARG(0), FORZA_DEVICE_TYPE_GAMEPAD);
+    uint32_t mask = ARG(0) == FORZA_DEVICE_TYPE_GAMEPAD ? (g_reported = connected_ports()) : 0;
     ret(c, mask, 1);
 }
 
 /* XGetDeviceChanges(DeviceType, pdwInsertions, pdwRemovals): TRUE when something changed since last asked */
 void hle_XGetDeviceChanges(X86Ctx *c) {
     uint32_t ins = 0, rem = 0;
-    if (ARG(0) == DEVICE_TYPE_GAMEPAD) {
+    if (ARG(0) == FORZA_DEVICE_TYPE_GAMEPAD) {
         uint32_t now = connected_ports();
         ins = now & ~g_reported, rem = g_reported & ~now;
         g_reported = now;
@@ -675,8 +676,8 @@ void hle_XGetDeviceChanges(X86Ctx *c) {
 /* XInputOpen(DeviceType, dwPort, dwSlot, pPollingParameters) */
 void hle_XInputOpen(X86Ctx *c) {
     uint32_t port = ARG(1);
-    int ok = ARG(0) == DEVICE_TYPE_GAMEPAD && port < 4 && (connected_ports() >> port & 1);
-    if (ktrace() || ktrace_input()) fprintf(stderr, "[xinput] XInputOpen port %u -> %s\n", port, ok ? "ok" : "none");
+    int ok = ARG(0) == FORZA_DEVICE_TYPE_GAMEPAD && port < 4 && (connected_ports() >> port & 1);
+    if (ktrace() || ktrace_input()) fprintf(stderr, "[xinput] XInputOpen type=%08X port %u -> %s\n", ARG(0), port, ok ? "ok" : "none");
     ret(c, ok ? HANDLE_BASE | port : 0, 4);
 }
 

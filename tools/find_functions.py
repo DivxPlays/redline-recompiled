@@ -21,6 +21,34 @@ MAX_JUMP_TABLE = 1024
 NORETURN_KERNEL = {95, 96, 49, 258}
 
 
+def profile_discovery_seeds(entry):
+    """Version-specific discovery exceptions live beside the other guest addresses."""
+    header = os.path.join(os.path.dirname(__file__), "..", "runtime", "forza_addresses.h")
+    selected = None
+    found = False
+    values = {}
+    for line in open(header):
+        line = line.strip()
+        if line.startswith("#if RECOMP_FORZA_PROFILE == FORZA_PROFILE_"):
+            found = line.endswith("USA")
+            values = {} if found else values
+        elif line.startswith("#elif RECOMP_FORZA_PROFILE == FORZA_PROFILE_"):
+            found = line.endswith("WORLD")
+            values = {} if found else values
+        elif found and line.startswith("#define FORZA_XBE_ENTRY "):
+            values["entry"] = int(line.rsplit(None, 1)[1].rstrip("uU"), 0)
+        elif found and line.startswith("#define FORZA_DISCOVERY_SEED_"):
+            _, name, value = line.split(None, 2)
+            values[name] = int(value.rstrip("uU"), 0)
+            if name == "FORZA_DISCOVERY_SEED_2" and values.get("entry") == entry:
+                selected = values.copy()
+        elif line.startswith("#else") and found:
+            found = False
+    if selected and selected.get("entry") == entry:
+        return [selected[k] for k in ("FORZA_DISCOVERY_SEED_1", "FORZA_DISCOVERY_SEED_2") if selected[k]]
+    return []
+
+
 class Discoverer:
     def __init__(self, img):
         self.img = img
@@ -200,6 +228,9 @@ class Discoverer:
         self.skipped_seeds = 0
         # jumped to as entry points, so seeded even inside covered code
         forced = self.crt_dispatch_seeds()
+        for seed in profile_discovery_seeds(self.img.info["entry"]):
+            if self.img.is_code(seed):
+                forced.add(seed)
         # each phase can uncover code holding more immediates/pointers; iterate until stable
         seen = set()
         while True:
@@ -210,11 +241,8 @@ class Discoverer:
                 seen.add(v)
                 if v in self.functions:
                     continue
-                # a switch's jump table embedded in code: decoding it as a function runs on into the real function
-                # after it, which then never gets its own entry (0x241420 swallowed the vtable method 0x241430)
-                if v in table_bytes and v not in forced:
-                    self.skipped_seeds += 1
-                    continue
+                # a switch's jump table embedded in code: decoding it as a function can run on into the real function
+                # after it, which then never gets its own entry
                 # inside reached code it is normally a label, unless it follows int3/nop alignment padding or
                 # an instruction that never falls through (ret / ret n / jmp rel32 / jmp rel8): then another walk
                 # (a bogus one, or a tail jump) ran over a real function start
@@ -224,11 +252,17 @@ class Discoverer:
                 after_jmp = self.img.read(v - 5, 1) == b"\xe9" or self.img.read(v - 2, 1) == b"\xeb"
                 # push ebp / mov ebp, esp: a frame prologue (a jump table decoded as code can cover a real start)
                 prologue = self.img.read(v, 3) == b"\x55\x8b\xec"
+                # A referenced function can also look like a jump-table entry when its first bytes were scanned as
+                # data. Alignment padding is strong evidence for a real boundary, so let it override that heuristic.
+                if v in table_bytes and v not in forced and not (after_pad or after_ret or after_jmp or prologue):
+                    self.skipped_seeds += 1
+                    continue
                 if v in covered and v not in forced and not after_pad and \
                         not ((after_ret or after_jmp or prologue) and v not in case_labels):
                     self.skipped_seeds += 1
                     continue
-                drain(collections.deque([(v, "imm_ptr" if v in self.imm_ptrs else "data_ptr")]))
+                tag = "forced" if v in forced else "imm_ptr" if v in self.imm_ptrs else "data_ptr"
+                drain(collections.deque([(v, tag)]))
         # pointer seeds that decode to garbage were just values that happened to look like code addresses
         return {va: f | {"source": self.functions[va]} for va, f in results.items()
                 if not (f["bad"] and self.functions[va] in ("data_ptr", "imm_ptr"))}

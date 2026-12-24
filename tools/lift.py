@@ -8,12 +8,14 @@ x86_unimpl(), so the output always compiles and the gaps are countable.
 Functions named in an --hle list are not lifted; their body becomes a call to the host function
 hle_<Name>(X86Ctx *c) in runtime/, which must honour the guest calling convention (pop its arguments).
 
-Usage: python tools/lift.py <file.xbe> <functions.json> <out_dir> [--hle runtime/hle.txt --symbols symbols.json]
+Usage: python tools/lift.py <file.xbe> <functions.json> <out_dir> [--hle runtime/profiles/<usa|world>/hle.txt --symbols symbols.json]
                             [--only 0xVA,...]
 """
 import collections
+import hashlib
 import json
 import os
+import re
 import sys
 
 import capstone
@@ -596,7 +598,40 @@ def write_if_changed(path, text):
         f.write(text)
 
 
-def load_hle(path, symbols_json):
+def load_profile_addresses(profile):
+    """Guest VAs are kept in the address profile; HLE lists refer to those names, not duplicate numbers."""
+    header = open(os.path.join(os.path.dirname(__file__), "..", "runtime", "forza_addresses.h")).read()
+    active = False
+    found = False
+    addresses = {}
+    for line in header.splitlines():
+        line = line.strip()
+        if line.startswith("#if RECOMP_FORZA_PROFILE == FORZA_PROFILE_"):
+            active = line.endswith(profile.upper())
+            found = found or active
+        elif line.startswith("#elif RECOMP_FORZA_PROFILE == FORZA_PROFILE_"):
+            active = line.endswith(profile.upper())
+            found = found or active
+        elif active and line.startswith("#define FORZA_ADDR_"):
+            _, name, value = line.split(None, 2)
+            addresses[name] = int(value.rstrip("uU"), 0)
+    if not found or not addresses:
+        sys.exit(f"No guest address profile found for {profile}")
+    return addresses
+
+
+def detect_profile(xbe):
+    digest = hashlib.sha1(open(xbe, "rb").read()).hexdigest()
+    header = open(os.path.join(os.path.dirname(__file__), "..", "runtime", "forza_addresses.h")).read()
+    hashes = {name.lower(): re.search(rf'#define FORZA_SHA1_{name} "([0-9a-f]+)"', header).group(1)
+              for name in ("USA", "WORLD")}
+    profile = next((name for name, value in hashes.items() if digest == value), None)
+    if not profile:
+        sys.exit(f"Unsupported Forza.xbe SHA-1 {digest}; choose a supported disc in the launcher")
+    return profile
+
+
+def load_hle(path, symbols_json, addresses):
     """HLE list: one function per line, `Name` (looked up in the symbol scan) or `0xVA Name`; # comments."""
     names = {s["name"]: s["va"] for s in json.load(open(symbols_json))["symbols"]} if symbols_json else {}
     hle = {}
@@ -604,7 +639,12 @@ def load_hle(path, symbols_json):
         line = line.split("#")[0].split()
         if not line:
             continue
-        if line[0].startswith("0x"):
+        if line[0].startswith("@"):
+            name = line[0][1:]
+            if name not in addresses:
+                sys.exit(f"HLE list: address macro {name} was not found in the selected profile")
+            hle[addresses[name]] = line[1]
+        elif line[0].startswith("0x"):
             hle[int(line[0], 16)] = line[1]
         elif line[0] in names:
             hle[names[line[0]]] = line[0]
@@ -625,7 +665,17 @@ def main():
         sys.exit(__doc__)
     xbe, funcs_json, out_dir = args
     only = {int(v, 16) for v in opts["--only"].split(",")} if "--only" in opts else None
-    hle = load_hle(opts["--hle"], opts.get("--symbols")) if "--hle" in opts else {}
+    profile = detect_profile(xbe)
+    runtime_dir = os.path.join(os.path.dirname(__file__), "..", "runtime")
+    hle_path = opts.get("--hle") or os.path.join(runtime_dir, "profiles", profile, "hle.txt")
+    legacy_hle = os.path.normcase(os.path.abspath(hle_path)) == os.path.normcase(
+        os.path.abspath(os.path.join(runtime_dir, "hle.txt")))
+    if legacy_hle:
+        hle_path = os.path.join(runtime_dir, "profiles", profile, "hle.txt")
+    if os.path.basename(os.path.dirname(hle_path)).lower() != profile:
+        sys.exit(f"{xbe} is {profile}, but {hle_path} selects another HLE profile")
+    print(f"detected {profile} Forza XBE; using {hle_path}")
+    hle = load_hle(hle_path, opts.get("--symbols"), load_profile_addresses(profile))
     img = Image(xbe)
     funcs = json.load(open(funcs_json))
     entries = {f["entry"] for f in funcs}

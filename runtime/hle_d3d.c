@@ -12,7 +12,7 @@ static void ret(X86Ctx *c, uint32_t value, int n) {
     c->esp += 4 + 4 * n;
 }
 
-extern GuestFn o_003C2A52; /* lifted original */
+extern GuestFn FORZA_ORIG_DMA_CREATE; /* lifted original for the selected XBE */
 
 /* CMiniport::CreateCtxDmaObject(id, class, base, limit, pObject) (thiscall): tell the push buffer interpreter
  * where each DMA context points, then run the original. Class 0x3D is an in-memory DMA object. D3D sizes its
@@ -22,7 +22,7 @@ void hle_CMiniport_CreateCtxDmaObject(X86Ctx *c) {
     uint32_t limit = ARG(3);
     if (limit == 0x07FFAFFF && GUEST_RAM_END > 0x08000000) limit = GUEST_RAM_END - 1;
     nv2a_dma_object(ARG(0), ARG(1), ARG(2), limit);
-    o_003C2A52(c);
+    FORZA_ORIG_DMA_CREATE(c);
 }
 
 /* ---------------- video overlay (Bink movies) ----------------

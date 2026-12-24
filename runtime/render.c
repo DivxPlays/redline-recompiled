@@ -2747,7 +2747,7 @@ void render_present(uint32_t addr) {
     static int log = -1, n, slow;
     static LARGE_INTEGER f, t0, last;
     static double worst, busy;
-    if (log < 0) log = getenv("FPSLOG") != NULL, QueryPerformanceFrequency(&f);
+    if (log < 0) log = cfg_get("FPSLOG", "fpslog", 0) != 0, QueryPerformanceFrequency(&f);
     if (!log) {
         present(addr);
         return;
@@ -2781,7 +2781,7 @@ void render_present(uint32_t addr) {
         if (ms > worst) worst = ms;
         slow += ms > 20, n++;
         static int all = -1; /* FPSLOG=2: every spacing too */
-        if (all < 0) all = atoi(getenv("FPSLOG")) == 2;
+        if (all < 0) all = getenv("FPSLOG") && atoi(getenv("FPSLOG")) == 2;
         if (all) fprintf(stderr, "[fps] %.1f%s", ms, n % 20 ? "" : "\n");
     } else t0 = start;
     last = start;

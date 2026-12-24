@@ -8,7 +8,7 @@
 
 #define ARG(i) M32(c->esp + 4 + 4 * (i))
 
-/* 0x1D96C0, bool __thiscall DisplayMode::Supported(max_width): the check Forza's display-mode picker (0x1DA960) runs
+/* Forza's bool __thiscall DisplayMode::Supported(max_width): the check Forza's display-mode picker runs
  * over its table {width, height, progressive, widescreen}: 1920x1080i, 1280x720p, 720x480p/i wide, 640x480p/i.
  * Every caller caps the width at 640, so retail Forza never leaves 480 lines though the table and engine hold HD
  * modes. This is the original check with the cap raised to the VIDEOMODE asked for (720: 1280, 1080: 1920); the
@@ -28,10 +28,10 @@ void hle_ForzaDisplayModeSupported(X86Ctx *c) {
     c->esp += 8; /* return address and the argument */
 }
 
-/* Frame rate (FRAME RATE: 30, 60, 120, 144). Forza paces itself by three values: the refresh rate (0x554F30: 60, 50
- * for PAL), vblanks per frame (0x554F24, 2 in the image), and from them D3D's presentation interval (0x1D95C0 builds
- * TWO_OR_IMMEDIATE into 0x5DA300, which 0x3B84B0 copies to D3D's 0x3C8F2C) and each frame's time step (0x1D9D10:
- * vblanks per frame / refresh, frame-time mode 0 at 0x5188FC): a fixed 1/30 s, so the game is locked at 30 and a
+/* Frame rate (FRAME RATE: 30, 60, 120, 144). The game paces itself by the refresh rate (FORZA_REFRESH_RATE: 60, 50
+ * for PAL), vblanks per frame (FORZA_VBLANKS_PER_FRAME, 2 in the image), and from them D3D's presentation interval
+ * and each frame's time step (FORZA_ADDR_FRAME_STEP divides vblanks per frame by refresh; its mode is
+ * FORZA_FRAME_TIME_MODE): a fixed 1/30 s, so the game is locked at 30 and a
  * frame drawn late slows it. Above 30, vblanks per frame is 1 (ONE_OR_IMMEDIATE: every vblank may bring a frame), the
  * vblank runs at the rate chosen (thread.c), and the refresh the step divides by follows how many vblanks the last
  * frame actually took (144 / 3 = 48: 1/48 s), so the game keeps real time at whatever rate it manages. Not vblanks
@@ -59,60 +59,56 @@ void forza_init(void) {
     g_fps = cfg_get("FRAMERATE", "framerate", 0);
     if (!g_fps) fprintf(stderr, "[forza] frame rate: auto, %d (the screen's refresh rate)\n", g_fps = screen_rate());
     if (g_fps > 60) g_vblank_hz = g_fps;
-    if (g_fps != 30) M32(0x554F24u) = 1; /* before the game builds its presentation interval from it */
+    if (g_fps != 30) M32(FORZA_VBLANKS_PER_FRAME) = 1; /* before the game builds its presentation interval from it */
     g_autodrive = getenv("AUTODRIVE") != NULL;
-    /* ULTRAWIDE: the camera's aspect (0x554F00) comes from these, 16:9 and split-screen's 32:9 (0x95A54, 0x1DA9C0);
-     * the game keeps the vertical view and sees more to the sides. The showroom's (0x33AB9E: viewport width / height
-     * x 0x495CD4, the 4:3 aspect, which is how much wider a 16:9 screen shows a pixel than 640x480 does) too; the
-     * 4:3 camera's other two reads of it (0x95A92, 0x1DA9E7) are for a 4:3 picture, which ULTRAWIDE leaves alone */
-    MF32(0x495CDCu) *= render_widen(), MF32(0x495CE0u) *= render_widen(), MF32(0x495CD4u) *= render_widen();
+    /* ULTRAWIDE: scale the camera's 16:9 and split-screen 32:9 aspect globals to keep the vertical view and see more to
+     * the sides. Scale the showroom's 4:3 aspect too. */
+    MF32(FORZA_WIDEN_ASPECT_16_9) *= render_widen(), MF32(FORZA_WIDEN_ASPECT_32_9) *= render_widen(),
+    MF32(FORZA_WIDEN_ASPECT_4_3) *= render_widen();
 }
 
-/* AUTODRIVE=1 (testing): the player's car drives itself, so a script can finish races (results, replays, career
- * money). 0x597E0 is CHumanDriver's step from the pad to the car's controls (car+0xA0, +0xE88), which the human
- * driver's step (0x5A680) then records for the replay (0xC1E50); the game's debug CAutoHumanDriver (flag 0x588B0E)
- * steps an AI there instead (0x599E0), but one set up so that it wanders off the track. Here the car's own second
- * driver steps there: the AI every player car gets (car+0x44, 0x22A8CF; it takes over after the finish), in the AI
- * cars' mode 0 (in its mode 1 it holds the car on the grid). 0xB0A50 runs a car's drivers, the human one and then
- * that AI, which would write the controls again after they were recorded: for the player's car it runs without it,
- * so the AI steps once, inside the human driver.
- * shortcut: the replay of such a race leaves the race's path after half a minute or so (two plays of one replay agree,
- * so likely the AI changes more of the car than the controls a replay records): it shows that replays play, not that
- * they are faithful; drive a race by hand for that.
- * shortcut: not in a Drivatar lesson (no opponents): the AI's planning there reads a list the race never set up (null
- * [this+0x4C] in 0x2518D0, reached from the AI's step) and the game stops; lessons are driven by hand or W. */
-static uint32_t g_auto_car, g_auto_ai; /* the player's car and its AI during 0xB0A50 */
-extern GuestFn o_000B0A50;
+/* AUTODRIVE=1 (testing): the player's car drives itself. The human driver reads controls from the pad, and the game's
+ * AI driver normally writes them again after the replay records them. Here the player's car runs without that second
+ * driver, so it steps once, inside the human driver. The change is limited to the player's car and the AI's driving
+ * mode (in its other mode it holds the car on the grid). This lets scripts finish races and check results, replays,
+ * and career progression. The game's debug auto-driver wanders off the track, so the player's AI driver is used only
+ * for the automated run. In ordinary play the AI takes over after the finish as usual.
+ * shortcut: replays of automated races leave the race path after a while, so they confirm the results screen and
+ * replay flow but not faithful replay behavior. Drivatar lessons are driven by hand because they lack the planning
+ * list the AI expects. */
+static uint32_t g_auto_car, g_auto_ai; /* the player's car and its AI during the car-driver pass */
+extern GuestFn FORZA_ORIG_CAR_DRIVERS;
 void hle_ForzaCarDrivers(X86Ctx *c) {
     uint32_t car = M32(c->esp + 4), human = M32(car + 0x40), ai = M32(car + 0x44);
-    achieve_car(car, human && M32(human) == 0x4902A4u);
-    if (!g_autodrive || !human || M32(human) != 0x4902A4u || !ai) { /* CHumanDriver's vtable */
-        o_000B0A50(c);
+    int is_player = human && M32(human) == FORZA_HUMAN_DRIVER_VTBL;
+    achieve_car(car, is_player);
+    if (!g_autodrive || !is_player || !ai) { /* CHumanDriver's vtable */
+        FORZA_ORIG_CAR_DRIVERS(c);
         return;
     }
     g_auto_car = car, g_auto_ai = ai;
     M32(car + 0x44) = 0;
-    o_000B0A50(c);
+    FORZA_ORIG_CAR_DRIVERS(c);
     M32(car + 0x44) = ai;
     g_auto_car = g_auto_ai = 0;
 }
 
-extern GuestFn o_000597E0;
+extern GuestFn FORZA_ORIG_HUMAN_CONTROLS;
 void hle_ForzaHumanControls(X86Ctx *c) {
     uint32_t self = c->ecx, car = M32(self + 0x18), ai = car && car == g_auto_car ? g_auto_ai : 0;
     if (!ai) {
-        o_000597E0(c);
+        FORZA_ORIG_HUMAN_CONTROLS(c);
         return;
     }
     uint32_t ctl = M32(c->esp + 4), arg = M32(c->esp + 8), mode = M32(ai + 0x64); /* return address, the controls, the
                                                                                     * step's input */
     M32(ai + 0x64) = 0;
-    M8(ai + 0x14) = 1; /* plan this step: the race loop shares planning out among the cars (0xB0DDA), but not to this one */
+    M8(ai + 0x14) = 1; /* plan this step: the race loop shares planning among the cars, but not to this one */
     c->ecx = ai;
     guest_call(c, M32(M32(ai) + 0xC), 1, &arg);
     c->ecx = self;
     M32(ai + 0x64) = mode;
-    if (M8(ctl + 3) & 0x60) { /* steering as a float (bits 5-6, 0xDE9D0): into the byte a replay records, as 0x599E0 */
+    if (M8(ctl + 3) & 0x60) { /* steering as a float (bits 5-6): into the byte a replay records */
         float f = MF32(ctl + 4), x = (f < 0 ? -f : f) - 1.0f;
         int v = (int)((1.0 - (double)x * x * x * x) * 127.0);
         v = v < 0 ? 0 : v > 127 ? 127 : v;
@@ -127,10 +123,10 @@ void hle_ForzaHumanControls(X86Ctx *c) {
  * surface; once D3D has waited for the GPU, a level 0 the game rendered to is copied back from its host target
  * (render.c), which is all that was ever drawn. Data (+4) is the surface's physical address. */
 void render_readback(uint32_t addr, uint32_t fmt, uint32_t size);
-extern GuestFn o_003BFCA0;
+extern GuestFn FORZA_ORIG_LOCK_2D_SURFACE;
 void hle_Lock2DSurface(X86Ctx *c) {
     uint32_t p = ARG(0), level = ARG(1);
-    o_003BFCA0(c);
+    FORZA_ORIG_LOCK_2D_SURFACE(c);
     if (!level) render_readback(M32(p + 4), M32(p + 0xC), M32(p + 0x10));
 }
 
@@ -140,23 +136,23 @@ void forza_vblank(void) {
     uint32_t now = nv2a_display();
     vblanks++;
     if (now != shown) { /* a new frame on screen: the next ones step as long as it took (at most 4 vblanks: loads) */
-        if (shown) M32(0x554F30u) = g_vblank_hz / (vblanks < 4 ? vblanks : 4); /* 60, 120, 144: whole numbers */
+        if (shown) M32(FORZA_REFRESH_RATE) = g_vblank_hz / (vblanks < 4 ? vblanks : 4); /* 60, 120, 144: whole numbers */
         shown = now, vblanks = 0;
     }
 }
 
 /* ---------------- Recomp Settings menu ----------------
  * Main menu items after OPTIONS: ACHIEVEMENTS (page 4), RECOMP SETTINGS and QUIT GAME. RECOMP SETTINGS opens a
- * screen built like Options (0x15A870: a title, then items added by 0x199580(label, description, icon, screen factory,
+ * screen built like Options: a title, then items added by the menu item constructor (label, description, icon, factory,
  * 0)) whose rows are this port's settings and pages of keyboard keys and controller buttons. A row's "factory" (called with ecx = the row's holder, which tells the rows apart) cycles its value in
  * recomp.ini, starts waiting for a new key, or opens a page; one that returns no screen is taken as a return to this
- * one. Menu text is a LocString {own text, -, string table 0x5BB308, u16 id} resolved by the table's Lookup (0x340C0)
+ * one. Menu text is a LocString {own text, -, string table FORZA_STRINGS, u16 id} resolved by the table's Lookup
  * whenever it is drawn, so ids from 0xF000 up are answered here, with the values as saved. */
-extern GuestFn o_000340C0; /* lifted originals */
-extern GuestFn o_0035B040;
-extern GuestFn o_00098230;
+extern GuestFn FORZA_ORIG_STRING_LOOKUP; /* lifted originals for the selected XBE */
+extern GuestFn FORZA_ORIG_MAIN_MENU;
+extern GuestFn FORZA_ORIG_UI_SWITCH;
 
-#define STRINGS 0x5BB308u /* the UI string table */
+#define STRINGS FORZA_STRINGS
 #define MY_ID 0xF000u     /* 0: entry and title, 1: its description, then label and description per row
                            * (the game's own string tables stop at id 10010) */
 #define SLOTS 256
@@ -301,7 +297,7 @@ void hle_ForzaStringLookup(X86Ctx *c) { /* StringTable::Lookup(id) (thiscall) ->
     enum { CHARS = 256 };
     uint32_t id = ARG(0) & 0xFFFF;
     if (id < MY_ID || id >= MY_ID + SLOTS) {
-        o_000340C0(c);
+        FORZA_ORIG_STRING_LOOKUP(c);
         return;
     }
     static uint32_t buf;
@@ -331,11 +327,11 @@ static struct {
 } g_holders[256]; /* the item each row was added as, newest last (a screen is built anew whenever it opens) */
 static int g_nholders;
 
-/* screen->AddItem(label id, label id + 1, icon, fn) (0x199580); returns the item's holder, the vector's last entry */
+/* screen->AddItem(label id, label id + 1, icon, fn); returns the item's holder, the vector's last entry */
 static uint32_t add_item(X86Ctx *c, uint32_t screen, uint32_t label, uint32_t icon, void (*fn)(X86Ctx *c)) {
     uint32_t a[5] = {locstr(0, label), locstr(1, label + 1), icon, hle_thunk(fn), 0};
     c->ecx = screen;
-    guest_call(c, 0x199580, 5, a);
+    guest_call(c, FORZA_ADDR_ADD_MENU_ITEM, 5, a);
     return M32(M32(screen + 0x2010) - 4);
 }
 
@@ -363,17 +359,18 @@ static void row_chosen(X86Ctx *c) { /* a row's factory (cdecl, no arguments; ecx
 
 /* a new screen of the Options class with the rows of `screen` */
 static uint32_t make_screen(X86Ctx *c, int screen) {
-    uint32_t size = 0x2160, s = guest_call(c, 0x59520, 1, &size); /* operator new, as 0x35AE60 does */
+    uint32_t size = 0x2160, s = guest_call(c, FORZA_ADDR_OPERATOR_NEW, 1, &size);
     if (!s) return 0;
     build_rows();
     uint32_t title = MY_ID;
     for (int r = 0; r < g_nrows; r++)
         if (g_rows[r].kind == R_PAGE && g_rows[r].i == screen) title = MY_ID + 2 + 2 * r;
-    uint32_t a[6] = {0, locstr(0, title), 0x4AC840 /* ico_main_options.xpr */, 0x4AC868 /* bkgd_OP_main.xpr */,
-                     locstr(1, 0), 0x4A4708 /* "UIFullScreenMenu" */};
+    uint32_t a[6] = {0, locstr(0, title), FORZA_MENU_ICON_BUNDLE, FORZA_MENU_BACKGROUND,
+                     locstr(1, 0), FORZA_MENU_CLASS_STRING};
     c->ecx = s;
-    guest_call(c, 0x199250, 6, a);
-    M32(s) = 0x4AC7C4, M32(s + 0x28) = 0x4AC74C, M32(s + 0xE0) = 0x4AC744, M32(s + 0xE4) = 0x4AC73C;
+    guest_call(c, FORZA_ADDR_MENU_CTOR, 6, a);
+    M32(s) = FORZA_MENU_VTBL_PRIMARY, M32(s + 0x28) = FORZA_MENU_VTBL_28,
+    M32(s + 0xE0) = FORZA_MENU_VTBL_E0, M32(s + 0xE4) = FORZA_MENU_VTBL_E4;
     M8(s + 0x2158) = 0;
     for (int r = 0; r < g_nrows; r++)
         if (g_rows[r].screen == screen) {
@@ -401,7 +398,7 @@ static void achievements_screen(X86Ctx *c) {
 }
 
 void hle_ForzaMainMenu(X86Ctx *c) { /* MainMenu::MainMenu(arg) (thiscall), then our items after OPTIONS */
-    o_0035B040(c);
+    FORZA_ORIG_MAIN_MENU(c);
     uint32_t screen = c->eax;
     build_rows();
     add_item(c, screen, MY_ID + 2 + 2 * ACH_ROW, 8 /* the OPTIONS icon of ico_Main.xpr */, achievements_screen);
@@ -410,13 +407,13 @@ void hle_ForzaMainMenu(X86Ctx *c) { /* MainMenu::MainMenu(arg) (thiscall), then 
     c->eax = screen;
 }
 
-/* 0x98230, UIManager::Switch(old, new) (thiscall): the manager keeps the screen on top at +4. Remembered so the
- * keyboard can tell a menu (the pause menu too) from the race, whose screen is CGameWindow (vtable 0x4958E4), with
- * CCountDownWindow (0x4BCC04) over it at the start; the vtables' RTTI names them. */
+/* UIManager::Switch(old, new) (thiscall): the manager keeps the screen on top at +4. Remember it so the keyboard can
+ * tell a menu (the pause menu too) from the race, whose screen is CGameWindow, with CCountDownWindow over it at the
+ * start; the vtables' RTTI name them. */
 static uint32_t g_ui;
 void hle_ForzaScreenSwitch(X86Ctx *c) {
     g_ui = c->ecx;
-    o_00098230(c);
+    FORZA_ORIG_UI_SWITCH(c);
 }
 
 /* a vtable's class from MSVC RTTI: the complete object locator sits at vtable-4, its type descriptor at +12, whose
@@ -434,21 +431,22 @@ const char *forza_screen(void) { return g_screen; }
 
 int forza_racing(void) { /* the race, or its countdown, on top (any thread) */
     uint32_t top = g_ui ? M32(g_ui + 4) : 0, vt = top ? M32(top) : 0;
-    return vt == 0x4958E4 || vt == 0x4BCC04;
+    return vt == FORZA_VTBL_GAME_WINDOW || vt == FORZA_VTBL_COUNTDOWN;
 }
 
 /* the race, its countdown, or its replay (CReplayOverlay over the race) while the replay's control bar is away: the
  * bar's top (+0x2A4, in 480 lines) slides up to 385 when shown and rests at 481 */
 int forza_race_view(void) {
     uint32_t top = g_ui ? M32(g_ui + 4) : 0, vt = top ? M32(top) : 0;
-    return vt == 0x4958E4 || vt == 0x4BCC04 || (vt == 0x4BEF3C && MF32(top + 0x2A4) >= 480);
+    return vt == FORZA_VTBL_GAME_WINDOW || vt == FORZA_VTBL_COUNTDOWN ||
+           (vt == FORZA_VTBL_REPLAY_OVERLAY && MF32(top + 0x2A4) >= 480);
 }
 
 /* the race, its countdown, or the pre-race screen over the track (CPreEventOverlay): pictures the game never keeps,
  * so a draw may go without a shader still compiling (render.c). Not replays, which may be photographed. */
 int forza_throwaway_view(void) {
     uint32_t top = g_ui ? M32(g_ui + 4) : 0, vt = top ? M32(top) : 0;
-    return vt == 0x4958E4 || vt == 0x4BCC04 || vt == 0x4BDD1C;
+    return vt == FORZA_VTBL_GAME_WINDOW || vt == FORZA_VTBL_COUNTDOWN || vt == FORZA_VTBL_PRE_EVENT;
 }
 
 int forza_menu_open(void) {
@@ -468,5 +466,5 @@ int forza_menu_open(void) {
         }
     }
     last = top;
-    return vt != 0x4958E4 && vt != 0x4BCC04;
+    return vt != FORZA_VTBL_GAME_WINDOW && vt != FORZA_VTBL_COUNTDOWN;
 }
