@@ -12,14 +12,21 @@ uint8_t *g_mem;
  * (o_) the hle_*.c wrappers call */
 static const FuncEntry *g_func_table;
 static uint32_t g_func_count;
-GuestFn o_000340C0, o_000597E0, o_00098230, o_000B0A50, o_0035B040, o_003A99B0, o_003ACF90, o_003BFCA0, o_003C2A52;
+GuestFn o_000340C0, o_000597E0, o_00077450, o_000774A0, o_00098230, o_000B0A50, o_000D2550, o_000D3240, o_000D6510, o_000D9950,
+    o_00121110, o_001E3290, o_001FA7B0, o_00265CC0, o_00265CDF, o_00265D96, o_00265FBE, o_0035B040, o_003A99B0, o_003ACF90, o_003BFCA0,
+    o_003C2A52, o_00411E76;
 
 /* after g_mem is reserved: the DLL gets it, the runtime its table and originals */
 void game_load(void) {
     static const struct { const char *name; GuestFn *fn; } origs[] = {
         {"o_000340C0", &o_000340C0}, {"o_000597E0", &o_000597E0}, {"o_00098230", &o_00098230},
-        {"o_000B0A50", &o_000B0A50}, {"o_0035B040", &o_0035B040}, {"o_003A99B0", &o_003A99B0},
-        {"o_003ACF90", &o_003ACF90}, {"o_003BFCA0", &o_003BFCA0}, {"o_003C2A52", &o_003C2A52}};
+        {"o_000B0A50", &o_000B0A50}, {"o_000D2550", &o_000D2550}, {"o_00121110", &o_00121110},
+        {"o_001E3290", &o_001E3290}, {"o_001FA7B0", &o_001FA7B0}, {"o_0035B040", &o_0035B040},
+        {"o_003A99B0", &o_003A99B0}, {"o_003ACF90", &o_003ACF90}, {"o_003BFCA0", &o_003BFCA0},
+        {"o_003C2A52", &o_003C2A52}, {"o_00077450", &o_00077450}, {"o_000774A0", &o_000774A0},
+        {"o_00265CC0", &o_00265CC0}, {"o_00265CDF", &o_00265CDF}, {"o_00265D96", &o_00265D96},
+        {"o_00265FBE", &o_00265FBE}, {"o_00411E76", &o_00411E76}, {"o_000D9950", &o_000D9950},
+        {"o_000D3240", &o_000D3240}, {"o_000D6510", &o_000D6510}};
     char path[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
     char *slash = n ? strrchr(path, '\\') : NULL;

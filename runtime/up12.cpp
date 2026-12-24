@@ -8,7 +8,7 @@
  * signals back; D3D11's GPU waits for it and draws the output into the window. Command allocators alternate, each
  * reused only once the queue is past the frame that last used it.
  *
- * Input is the frame the game composed (its HUD included: there is no picture without it), its depth (0 near, 1 far)
+ * Input is the frame the game composed (without its HUD: render.c lays that over the output), its depth (0 near, 1 far)
  * and the scene's motion (render.c: screen UV, a frame ago minus now, unjittered), with the camera jitter the scene
  * was drawn with, in input pixels. DLSS's quality mode follows the actual ratio, from DLAA at 1x to Ultra Performance
  * at 3x; FSR 3 takes any ratio. Either is made again when a size changes. The DLLs (nvngx_dlss.dll and AMD's signed
@@ -51,8 +51,17 @@ typedef struct {
     ID3D12Resource *t12;
     ID3D11ShaderResourceView *srv;
     UINT w, h;
+    DXGI_FORMAT f;
 } Shared;
 static Shared g_color, g_depth, g_motion, g_out;
+
+static void finish(UINT64 fence) { /* until the card has done all up to there: what it still reads may not be released */
+    if (!g_f12 || g_f12->GetCompletedValue() >= fence) return;
+    HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
+    g_f12->SetEventOnCompletion(fence, e);
+    WaitForSingleObject(e, 2000);
+    CloseHandle(e);
+}
 
 static void release(Shared *s) {
     if (s->srv) s->srv->Release();
@@ -63,7 +72,8 @@ static void release(Shared *s) {
 
 /* a texture both devices see: made on D3D11 with an NT handle, opened on D3D12; bind: D3D11 bindings beyond reading */
 static int shared(Shared *s, UINT w, UINT h, DXGI_FORMAT f, UINT bind) {
-    if (s->t11 && s->w == w && s->h == h) return 1;
+    if (s->t11 && s->w == w && s->h == h && s->f == f) return 1;
+    if (s->t11) finish(g_fence);
     release(s);
     D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, f, {1, 0}, D3D11_USAGE_DEFAULT,
                                D3D11_BIND_SHADER_RESOURCE | bind, 0,
@@ -81,7 +91,7 @@ static int shared(Shared *s, UINT w, UINT h, DXGI_FORMAT f, UINT bind) {
     }
     r->Release(), CloseHandle(h12);
     g_d11->CreateShaderResourceView(s->t11, NULL, &s->srv);
-    s->w = w, s->h = h;
+    s->w = w, s->h = h, s->f = f;
     return 1;
 }
 
@@ -162,8 +172,11 @@ static int dlss_ready(void) {
     return g_dlss_ok = 1;
 }
 
+static int g_hdr; /* the frame is linear light with values past 1 (white), else colours as displayed */
+static int g_dlss_hdr, g_fsr_hdr; /* as each was made for */
+
 static int dlss_make(UINT iw, UINT ih, UINT ow, UINT oh) {
-    if (g_dlss) NVSDK_NGX_D3D12_ReleaseFeature(g_dlss), g_dlss = NULL;
+    if (g_dlss) finish(g_fence), NVSDK_NGX_D3D12_ReleaseFeature(g_dlss), g_dlss = NULL;
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     double ratio = (double)ow / iw;
@@ -176,6 +189,7 @@ static int dlss_make(UINT iw, UINT ih, UINT ow, UINT oh) {
     p.Feature.InWidth = iw, p.Feature.InHeight = ih, p.Feature.InTargetWidth = ow, p.Feature.InTargetHeight = oh;
     p.Feature.InPerfQualityValue = q;
     p.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes; /* LDR, motion at the input's size, unjittered */
+    if (g_hdr) p.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     NVSDK_NGX_Result r = NGX_D3D12_CREATE_DLSS_EXT(g_list, 1, 1, &g_dlss, g_ngx, &p);
     if (NVSDK_NGX_FAILED(r)) {
         fprintf(stderr, "[dlss] cannot create for %ux%u -> %ux%u (%08X)\n", iw, ih, ow, oh, (unsigned)r);
@@ -183,14 +197,14 @@ static int dlss_make(UINT iw, UINT ih, UINT ow, UINT oh) {
         return 0;
     }
     static const char *names[] = {"Performance", "Balanced", "Quality", "Ultra Performance", "Ultra Quality", "DLAA"};
-    fprintf(stderr, "[dlss] %ux%u -> %ux%u (%s, %.0f ms)\n", iw, ih, ow, oh, names[q], ms_since(t0));
-    g_dlss_in[0] = iw, g_dlss_in[1] = ih, g_dlss_out[0] = ow, g_dlss_out[1] = oh;
+    fprintf(stderr, "[dlss] %ux%u -> %ux%u (%s%s, %.0f ms)\n", iw, ih, ow, oh, names[q], g_hdr ? ", HDR" : "", ms_since(t0));
+    g_dlss_hdr = g_hdr, g_dlss_in[0] = iw, g_dlss_in[1] = ih, g_dlss_out[0] = ow, g_dlss_out[1] = oh;
     return 1;
 }
 
 static int dlss_record(UINT iw, UINT ih, UINT ow, UINT oh, float jx, float jy, int reset) {
     if (!dlss_ready()) return 0;
-    if (!g_dlss || iw != g_dlss_in[0] || ih != g_dlss_in[1] || ow != g_dlss_out[0] || oh != g_dlss_out[1]) {
+    if (!g_dlss || g_hdr != g_dlss_hdr || iw != g_dlss_in[0] || ih != g_dlss_in[1] || ow != g_dlss_out[0] || oh != g_dlss_out[1]) {
         if (!dlss_make(iw, ih, ow, oh)) return 0;
         reset = 1;
     }
@@ -237,7 +251,7 @@ static int fsr_ready(void) {
 }
 
 static int fsr_make(UINT iw, UINT ih, UINT ow, UINT oh) {
-    if (g_fsr) g_ffx.DestroyContext(&g_fsr, NULL), g_fsr = NULL;
+    if (g_fsr) finish(g_fence), g_ffx.DestroyContext(&g_fsr, NULL), g_fsr = NULL;
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     ffxCreateBackendDX12Desc be = {};
@@ -246,7 +260,8 @@ static int fsr_make(UINT iw, UINT ih, UINT ow, UINT oh) {
     ffxCreateContextDescUpscale up = {};
     up.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     up.header.pNext = &be.header;
-    up.flags = FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE; /* the frame's colours are as displayed, not linear */
+    up.flags = g_hdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE
+                     : FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE; /* the frame's colours are as displayed, not linear */
     up.maxRenderSize = {iw, ih};
     up.maxUpscaleSize = {ow, oh};
     up.fpMessage = fsr_message;
@@ -256,14 +271,15 @@ static int fsr_make(UINT iw, UINT ih, UINT ow, UINT oh) {
         g_fsr = NULL;
         return 0;
     }
-    fprintf(stderr, "[fsr3] %ux%u -> %ux%u (%.0f ms)\n", iw, ih, ow, oh, ms_since(t0));
-    g_fsr_in[0] = iw, g_fsr_in[1] = ih, g_fsr_out[0] = ow, g_fsr_out[1] = oh;
+    fprintf(stderr, "[fsr3] %ux%u -> %ux%u (%s%.0f ms)\n", iw, ih, ow, oh, g_hdr ? "HDR, " : "", ms_since(t0));
+    g_fsr_hdr = g_hdr, g_fsr_in[0] = iw, g_fsr_in[1] = ih, g_fsr_out[0] = ow, g_fsr_out[1] = oh;
     return 1;
 }
 
+extern "C" int forza_view(float v[3]); /* hle_forza.c */
 static int fsr_record(UINT iw, UINT ih, UINT ow, UINT oh, float jx, float jy, int reset, float ms) {
     if (!fsr_ready()) return 0;
-    if (!g_fsr || iw != g_fsr_in[0] || ih != g_fsr_in[1] || ow != g_fsr_out[0] || oh != g_fsr_out[1]) {
+    if (!g_fsr || g_hdr != g_fsr_hdr || iw != g_fsr_in[0] || ih != g_fsr_in[1] || ow != g_fsr_out[0] || oh != g_fsr_out[1]) {
         if (!fsr_make(iw, ih, ow, oh)) return 0;
         reset = 1;
     }
@@ -280,8 +296,10 @@ static int fsr_record(UINT iw, UINT ih, UINT ow, UINT oh, float jx, float jy, in
     d.upscaleSize = {ow, oh};
     d.enableSharpening = true, d.sharpness = 0.3f;
     d.frameTimeDelta = ms, d.preExposure = 1, d.reset = reset != 0;
-    /* the game's camera is not known here: a racing camera's planes and field of view, for FSR's depth estimates */
-    d.cameraNear = 0.1f, d.cameraFar = 3000.0f, d.cameraFovAngleVertical = 0.95f, d.viewSpaceToMetersFactor = 1;
+    /* for FSR's depth estimates; outside a race (a camera not known here) a racing one's */
+    float v[3];
+    if (!forza_view(v)) v[0] = 0.95f, v[1] = 0.1f, v[2] = 3000;
+    d.cameraFovAngleVertical = v[0], d.cameraNear = v[1], d.cameraFar = v[2], d.viewSpaceToMetersFactor = 1;
     ffxReturnCode_t r = g_ffx.Dispatch(&g_fsr, &d.header);
     if (r != FFX_API_RETURN_OK) {
         static int told;
@@ -325,15 +343,17 @@ extern "C" void upscale_warm(int which, ID3D11Device *dev, ID3D11DeviceContext *
 
 extern "C" int upscale_warming(void) { return InterlockedCompareExchange(&g_warming, 0, 0) != 0; }
 
-/* which (2 DLSS, 3 FSR 3): the frame `color` (iw x ih), its depth (R32F) and motion (RG16F) -> a view of the
- * upscaled picture (ow x oh), or NULL when the upscaler cannot run (the caller scales as before) */
+/* which (2 DLSS, 3 FSR 3): the frame `color` (iw x ih; hdr: linear light, RGBA16F, else as displayed, BGRA8), its
+ * depth (R32F) and motion (RG16F) -> a view of the upscaled picture (ow x oh), or NULL when the upscaler cannot run (the
+ * caller scales as before) */
 extern "C" ID3D11ShaderResourceView *upscale_run(int which, ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *color,
                                                  ID3D11Texture2D *depth, ID3D11Texture2D *motion, unsigned iw, unsigned ih,
-                                                 unsigned ow, unsigned oh, float jx, float jy, int reset, float ms) {
+                                                 unsigned ow, unsigned oh, float jx, float jy, int reset, float ms, int hdr) {
+    g_hdr = hdr;
     if (!init12(dev, ctx) || (which == 2 && !dlss_ready()) || (which == 3 && !fsr_ready())) return NULL;
-    if (!shared(&g_color, iw, ih, DXGI_FORMAT_B8G8R8A8_UNORM, 0) || !shared(&g_depth, iw, ih, DXGI_FORMAT_R32_FLOAT, 0) ||
-        !shared(&g_motion, iw, ih, DXGI_FORMAT_R16G16_FLOAT, 0) ||
-        !shared(&g_out, ow, oh, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_UNORDERED_ACCESS))
+    if (!shared(&g_color, iw, ih, hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM, 0) ||
+        !shared(&g_depth, iw, ih, DXGI_FORMAT_R32_FLOAT, 0) || !shared(&g_motion, iw, ih, DXGI_FORMAT_R16G16_FLOAT, 0) ||
+        !shared(&g_out, ow, oh, hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_UNORDERED_ACCESS))
         return NULL;
     g_c11->CopyResource(g_color.t11, color);
     g_c11->CopyResource(g_depth.t11, depth);
@@ -342,12 +362,7 @@ extern "C" ID3D11ShaderResourceView *upscale_run(int which, ID3D11Device *dev, I
     g_queue->Wait(g_f12, g_fence);
 
     int k = (int)(g_turn++ & 1); /* an allocator the queue is done with */
-    if (g_f12->GetCompletedValue() < g_alloc_used[k]) {
-        HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
-        g_f12->SetEventOnCompletion(g_alloc_used[k], e);
-        WaitForSingleObject(e, 2000);
-        CloseHandle(e);
-    }
+    finish(g_alloc_used[k]);
     g_alloc[k]->Reset();
     g_list->Reset(g_alloc[k], NULL);
     ID3D12Resource *in[3] = {g_color.t12, g_depth.t12, g_motion.t12};

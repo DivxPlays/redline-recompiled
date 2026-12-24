@@ -1,6 +1,8 @@
 """Extract an Xbox XDVDFS image: an XISO, or a full-disc (Redump) dump.
 
 Usage: python tools/xiso_extract.py <image.iso> <out_dir>
+
+A folder that already holds this image's Forza.xbe keeps its files; only what is missing is added.
 """
 import os
 import struct
@@ -25,11 +27,9 @@ def extract(iso_path, out_dir):
         if base:
             print(f"a full-disc image: the game's volume starts at {base:#x}")
         root_sector, root_size = struct.unpack_from("<II", vd, 20)
-        count = 0
-        total = 0
+        files = []  # (where to, offset, size)
 
         def walk(dir_sector, dir_size, path):
-            nonlocal count, total
             if dir_size == 0:
                 return
             f.seek(base + dir_sector * SECTOR)
@@ -56,26 +56,44 @@ def extract(iso_path, out_dir):
                     os.makedirs(target, exist_ok=True)
                     walk(sector, size, target)
                 else:
-                    f.seek(base + sector * SECTOR)
-                    remaining = size
-                    with open(target, "wb") as out:
-                        while remaining:
-                            chunk = f.read(min(remaining, 1 << 22))
-                            if not chunk:
-                                sys.exit(f"truncated image while reading {target}")
-                            out.write(chunk)
-                            remaining -= len(chunk)
-                    count += 1
-                    total += size
+                    files.append((target, base + sector * SECTOR, size))
 
         os.makedirs(out_dir, exist_ok=True)
         walk(root_sector, root_size, out_dir)
+
+        def there(target, at, size):
+            """this image's file, unpacked before"""
+            f.seek(at)
+            return os.path.exists(target) and open(target, "rb").read() == f.read(size)
+
+        # The launcher takes a folder with the right Forza.xbe for a whole disc, so that file goes last. Up to 0.3.0 it
+        # went first: one stopped part way has it, lacks others, and the last one it reached may be cut short, the start of
+        # the disc's (any other smaller file is the player's own).
+        marker = [e for e in files if e[0].lower() == os.path.join(out_dir, "forza.xbe").lower()]
+        if marker and there(*marker[0]):
+            last = [e for e in files if e not in marker and os.path.exists(e[0])][-1:]
+            files = [e for e in files if not os.path.exists(e[0]) or e in last and
+                     os.path.getsize(e[0]) < e[2] and there(e[0], e[1], os.path.getsize(e[0]))]
+        else:
+            files = [e for e in files if e not in marker] + marker
+        for target, at, size in files:
+            f.seek(at)
+            remaining = size
+            with open(target + ".part", "wb") as out:
+                while remaining:
+                    chunk = f.read(min(remaining, 1 << 22))
+                    if not chunk:
+                        sys.exit(f"This disc image is incomplete: it ends inside {os.path.relpath(target, out_dir)}. Copy "
+                                 "the image again, or make it again from the disc.")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+            os.replace(target + ".part", target)
 
     xbe = os.path.join(out_dir, "default.xbe")
     assert os.path.exists(xbe), "default.xbe missing - extraction likely wrong"
     with open(xbe, "rb") as x:
         assert x.read(4) == b"XBEH", "default.xbe has bad magic"
-    print(f"extracted {count} files, {total / 2**20:.1f} MiB -> {out_dir}")
+    print(f"extracted {len(files)} files, {sum(e[2] for e in files) / 2**20:.1f} MiB -> {out_dir}")
 
 
 if __name__ == "__main__":

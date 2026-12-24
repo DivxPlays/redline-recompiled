@@ -18,11 +18,15 @@ guest bytes, then of {colour format, width, height} seeded with that. Keys alrea
 The game often draws a texture from a lower mip level down (distant objects, and while a track streams in: Silverstone
 showed 128x128 textures as 32x32 from level 2), which is a texture of its own to the renderer. Those keys go to
 dump/aliases.txt as "<key> <key of the whole texture>", so a pack gives them the whole texture's replacement.
-The textures of media/Fonts are listed in dump/nopack.txt: the UI fills boxes from single texels of its text font
-(Arial_16.xpr), which an upscale blurs (the main menu's black bars turned see-through), so packs leave fonts alone.
+dump/nopack.txt lists what packs leave alone: the fonts (media/Fonts: the UI fills boxes from single texels of its text
+font, Arial_16.xpr, which an upscale blurs: the main menu's black bars turned see-through), the speedometer dials (their
+digits are 10 pixels tall, and the upscale breaks them) and textures of 2048 or more a side (a pack's pictures are no
+larger, so theirs came out smaller: car, event and maker icons). dump/soft.txt lists the menus' backgrounds, where the
+upscale draws thin dark lines along soft stripes: tools/texpack.py keeps those within the original's own shades.
 """
 import ctypes
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -39,6 +43,8 @@ FORMATS = {0x00: ("L8", 1, 1), 0x02: ("1555", 1, 2), 0x03: ("X555", 1, 2), 0x04:
            0x0F: ("DXT5", 0, -16), 0x10: ("1555", 0, 2), 0x11: ("565", 0, 2), 0x12: ("ARGB8", 0, 4),
            0x13: ("L8", 0, 1), 0x19: ("A8", 1, 1), 0x1A: ("A8L8", 1, 2), 0x1C: ("X555", 0, 2), 0x1D: ("4444", 0, 2),
            0x1E: ("XRGB8", 0, 4)}
+NOPACK = re.compile(r"\\fonts\\|\\hud\\hud_([mk]\d|1st3rd)", re.I)  # by name, archives' inner names included
+SOFT = re.compile(r"\\bkgd[^\\]*$", re.I)
 FOURCC = {"DXT1": b"DXT1", "DXT3": b"DXT3", "DXT5": b"DXT5"}
 
 
@@ -157,19 +163,21 @@ def write_dds(path, w, h, info, data, pitch):
         body = to_bgra(kind, px).tobytes()
         hd[2] |= 0x8
         hd[5], hd[20], hd[22], hd[23], hd[24], hd[25], hd[26] = w * 4, 0x41, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000
-    with open(path, "wb") as f:
+    with open(path + ".part", "wb") as f:  # whole or not at all: what is there is never made again
         f.write(struct.pack("<32I", *hd))
         f.write(body)
+    os.replace(path + ".part", path)
 
 
 class Extractor:
     def __init__(self, dump):
         self.dump, self.hash = dump, hash_dll()
-        self.have = {f[:16].upper() for f in os.listdir(dump)} if os.path.isdir(dump) else set()
         os.makedirs(dump, exist_ok=True)
+        self.have = {f.name[:16].upper() for f in os.scandir(dump)  # up to 0.3.0, a stop could leave one of 0 or 128 bytes
+                     if f.name.lower().endswith(".dds") and f.stat().st_size > 128}
         self.seen = self.written = 0
-        self.aliases, self.full, self.fonts = {}, set(), set()
-        self.font = False  # the file being read is a font
+        self.aliases, self.full, self.nopack, self.soft = {}, set(), set(), set()
+        self.name = ""  # the file being read
 
     def texture(self, fmt, size, data):
         d = describe(fmt, size)
@@ -183,8 +191,10 @@ class Extractor:
         key = "%016X" % self.hash(struct.pack("<3I", color, w, h), 12, hc)
         self.seen += 1
         self.full.add(key)
-        if self.font:
-            self.fonts.add(key)
+        if max(w, h) >= 2048 or NOPACK.search(self.name):
+            self.nopack.add(key)
+        elif SOFT.search(self.name):
+            self.soft.add(key)
         kind, swizzled, bpp = info
         off, levels = 0, max1((fmt >> 16) & 15)
         for l in range(1, levels if pitch == 0 else 0):  # the chain from each lower level on
@@ -242,6 +252,7 @@ class Extractor:
 
     def blob(self, b, name):
         if b[:4] == b"XPR0":
+            self.name = name.replace("/", "\\")
             self.xpr(b)
         elif b[:4] == b"\xaa\xaa\xc0\xc0":
             self.bundle(b, name)
@@ -265,8 +276,9 @@ def main():
     files = []
     for root, _, fs in os.walk(os.path.join(game, "media")):
         files += [os.path.join(root, f) for f in fs if not f.lower().endswith((".bik", ".wma", ".xwb", ".xsb", ".sxwad"))]
+    if not files:  # and the lists below stay as they are
+        sys.exit(f"The game's files are not in {game}: is its drive connected?")
     for i, path in enumerate(sorted(files)):
-        x.font = os.sep + "fonts" + os.sep in path.lower()
         with open(path, "rb") as f:
             x.blob(f.read(), os.path.relpath(path, game))
         if i % 50 == 0:
@@ -274,13 +286,15 @@ def main():
         if i % 10 == 9:  # what the launcher's bar reads
             print(f"progress: {i + 1}/{len(files)} files", flush=True)
     path = os.path.join(dump, "aliases.txt")
-    old = dict(line.split() for line in open(path)) if os.path.exists(path) else {}
+    old = dict(p for p in map(str.split, open(path)) if len(p) == 2) if os.path.exists(path) else {}
     old.update(x.aliases)
     old = {k: v for k, v in old.items() if k not in x.full}  # a lower level that is a whole texture too stays itself
-    with open(path, "w") as f:
+    with open(path + ".part", "w") as f:
         f.writelines(f"{k} {v}\n" for k, v in sorted(old.items()))
-    with open(os.path.join(dump, "nopack.txt"), "w") as f:
-        f.writelines(k + "\n" for k in sorted(x.fonts))
+    os.replace(path + ".part", path)
+    for name, keys in ("nopack", x.nopack), ("soft", x.soft):
+        with open(os.path.join(dump, name + ".txt"), "w") as f:
+            f.writelines(k + "\n" for k in sorted(keys))
     print(f"{x.seen} textures in {len(files)} files; {x.written} new ones written to {dump}, {len(old)} aliases")
 
 

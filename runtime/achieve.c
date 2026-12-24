@@ -106,7 +106,7 @@ static void save(void) {
     file_for(p, sizeof p);
     FILE *f = fopen(p, "w");
     if (!f) {
-        fprintf(stderr, "[achieve] cannot save %s\n", p);
+        fprintf(stderr, "[achieve] cannot save the profile's achievements\n"); /* not whose: a crash report is public */
         return;
     }
     fprintf(f, "earned=%llx\nwins=%d\npodiums=%d\ntracks=%x\nregions=%x\ncities=%x\n", (unsigned long long)g.earned,
@@ -121,7 +121,7 @@ static void load(const char *profile) {
     file_for(p, sizeof p);
     FILE *f = fopen(p, "r");
     if (!f) {
-        fprintf(stderr, "[achieve] profile %s: new\n", g.profile);
+        fprintf(stderr, "[achieve] profile: new\n");
         return;
     }
     while (fgets(line, sizeof line, f)) {
@@ -131,7 +131,7 @@ static void load(const char *profile) {
         sscanf(line, "tracks=%x", &g.tracks), sscanf(line, "regions=%x", &g.regions), sscanf(line, "cities=%x", &g.cities);
     }
     fclose(f);
-    fprintf(stderr, "[achieve] profile %s: %d of %d earned\n", g.profile, achieve_earned(), A_COUNT);
+    fprintf(stderr, "[achieve] profile: %d of %d earned\n", achieve_earned(), A_COUNT);
 }
 
 static void unlock(int a) {

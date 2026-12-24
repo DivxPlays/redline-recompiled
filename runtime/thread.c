@@ -38,6 +38,8 @@ THREAD_LOCAL X86Ctx *t_ctx; /* this host thread's guest context, for crash repor
 static volatile long g_gil_next, g_gil_serving;
 volatile long g_gil_waiters;
 static LONGLONG g_gil_since, g_gil_quantum; /* QPC time the holder took the lock; 1 ms in QPC ticks */
+static volatile unsigned long g_ms_now;     /* milliseconds, set by ms_clock each millisecond (0: not yet) */
+static unsigned long g_gil_since_ms;        /* g_ms_now when the holder took the lock */
 
 /* GILLOG=1: every 2 s, how busy the lock was, who held it most (thread, guest function last entered, ms) and how
  * long threads waited for it; all kept by the holder, so no locking of its own */
@@ -52,8 +54,10 @@ typedef struct {
     double held, waited, worst_wait, worst_hold;
     int n;
     uint32_t worst_fn; /* guest function last entered when the longest hold ended */
+    uint32_t start;    /* the guest thread's start routine (0: main or a host thread) */
 } GilStat;
 static GilStat g_gil_stat[64];
+static THREAD_LOCAL uint32_t t_start; /* this guest thread's start routine, for GILLOG */
 static LONGLONG g_gil_window;
 DWORD g_dpc_tid; /* the vblank/DPC thread, named in the GILLOG report */
 
@@ -66,7 +70,7 @@ static int gil_stat(void) {
     DWORD tid = GetCurrentThreadId();
     int i;
     for (i = 0; i < 63 && g_gil_stat[i].tid && g_gil_stat[i].tid != tid; i++) {}
-    g_gil_stat[i].tid = tid;
+    g_gil_stat[i].tid = tid, g_gil_stat[i].start = t_start;
     return i;
 }
 
@@ -88,7 +92,7 @@ void gil_acquire(void) {
     InterlockedDecrement(&g_gil_waiters);
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    g_gil_since = now.QuadPart;
+    g_gil_since = now.QuadPart, g_gil_since_ms = g_ms_now;
     if (gil_log()) {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
@@ -120,8 +124,8 @@ void gil_release(void) {
             for (count = 0; count < 64 && g_gil_stat[count].tid; count++) {}
             qsort(g_gil_stat, count, sizeof g_gil_stat[0], by_held);
             for (int k = 0; k < count && k < 8; k++)
-                fprintf(stderr, " %s%lu/%08X %.0fms (hold worst %.1f at %08X; wait %.1f avg %.1f worst)",
-                        g_gil_stat[k].tid == g_dpc_tid ? "DPC " : "", g_gil_stat[k].tid, g_gil_stat[k].fn,
+                fprintf(stderr, " %s%lu[%08X]/%08X %.0fms (hold worst %.1f at %08X; wait %.1f avg %.1f worst)",
+                        g_gil_stat[k].tid == g_dpc_tid ? "DPC " : "", g_gil_stat[k].tid, g_gil_stat[k].start, g_gil_stat[k].fn,
                         g_gil_stat[k].held, g_gil_stat[k].worst_hold, g_gil_stat[k].worst_fn,
                         g_gil_stat[k].n ? g_gil_stat[k].waited / g_gil_stat[k].n : 0, g_gil_stat[k].worst_wait);
             fprintf(stderr, "\n");
@@ -134,6 +138,10 @@ void gil_release(void) {
 }
 
 void gil_yield(void) {
+    /* called at every loop turn of guest code while a thread waits: the time comes from g_ms_now, which ms_clock
+     * updates each millisecond, not from QueryPerformanceCounter, which costs 120 ns under Proton (17 on Windows)
+     * and made the game run at a quarter of its speed on a Steam Deck. 2 steps: a quantum of 1-2 ms. */
+    if (g_ms_now && g_ms_now - g_gil_since_ms < 2 && !g_gil_urgent) return;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     if (!g_gil_quantum) {
@@ -141,7 +149,7 @@ void gil_yield(void) {
         QueryPerformanceFrequency(&f);
         g_gil_quantum = f.QuadPart / 1000;
     }
-    if (now.QuadPart - g_gil_since < g_gil_quantum && !g_gil_urgent) return;
+    if (!g_ms_now && now.QuadPart - g_gil_since < g_gil_quantum && !g_gil_urgent) return; /* no DPC thread yet */
     /* at DISPATCH_LEVEL or above nothing may preempt: not DPCs (vblank, flip queue) a thread's raised-IRQL code
      * guards against, nor threads in the middle of a DPC */
     if (t_ctx && M8(t_ctx->fs_base + 0x24) >= 2) {
@@ -203,6 +211,7 @@ uint32_t thread_env_init(X86Ctx *c, uint32_t stack_size, uint32_t tls_size) {
     if (!process) {
         process = kernel_alloc(0x20);
         memset(g_mem + process, 0, 0x20);
+        M32(process + 8) = M32(process + 12) = process + 8; /* an empty list: TlsFree walks it (0 crashed it) */
         M32(process + 0x14) = 60;
         M8(process + 0x18) = 8;
     }
@@ -364,6 +373,7 @@ void thread_name(const char *fmt, ...) {
 static DWORD WINAPI thread_proc(void *p) {
     ThreadStart *ts = p;
     thread_name("guest %08X", ts->start_routine);
+    t_start = ts->start_routine;
     X86Ctx *c = &ts->ctx;
     gil_acquire();
     uint32_t target;
@@ -376,7 +386,9 @@ static DWORD WINAPI thread_proc(void *p) {
         target = ts->start_routine;
     }
     PUSH32(0);
+    uint32_t stack = M32(c->fs_base + 8), tls = M32(current_thread(c) + 0x28);
     run_guest(c, target);
+    guest_free(stack), guest_free(tls); /* not the KPCR and KTHREAD: the thread's handle can still be waited on */
     gil_release();
     free(ts);
     return 0;
@@ -732,6 +744,25 @@ void dpc_kick(void) {
     if (g_dpc_kick) SetEvent(g_dpc_kick);
 }
 
+/* DPCLOG=1: every 2 s, which DPC routines ran and how often */
+static void dpc_log(uint32_t routine, double ms) {
+    static int log = -1, n;
+    static struct { uint32_t fn, count; } seen[16];
+    static double since;
+    if (log < 0) log = getenv("DPCLOG") != NULL;
+    if (!log) return;
+    int i;
+    for (i = 0; i < n && seen[i].fn != routine; i++) {}
+    if (i == n && n < 16) seen[n++].fn = routine;
+    if (i < 16) seen[i].count++;
+    if (!since) since = ms;
+    if (ms - since < 2000) return;
+    fprintf(stderr, "[dpc] in %.0f ms:", ms - since);
+    for (i = 0; i < n; i++) fprintf(stderr, " %08X x%u", seen[i].fn, seen[i].count);
+    fprintf(stderr, "\n");
+    n = 0, since = ms;
+}
+
 static DWORD WINAPI dpc_proc(void *p) {
     thread_name("vblank / DPC");
     t_ctx = &g_dpc_ctx;
@@ -810,12 +841,30 @@ static DWORD WINAPI dpc_proc(void *p) {
             M8(dpc + 2) = 0;
             uint32_t args[4] = {dpc, M32(dpc + 0x10), M32(dpc + 0x14), M32(dpc + 0x18)};
             guest_call(&g_dpc_ctx, M32(dpc + 0x0C), 4, args);
+            dpc_log(M32(dpc + 0x0C), ms);
         }
         gil_release();
     }
 }
 
+/* g_ms_now for gil_yield, each millisecond, by a thread of its own: one that waits for the lock (the DPC thread)
+ * would stop the clock while the holder waits for it to move, and never hand over */
+static DWORD WINAPI ms_clock(void *p) {
+    thread_name("lock clock");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); /* it must tick while every core is busy */
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER qf, q, due = {.QuadPart = -10000};
+    QueryPerformanceFrequency(&qf);
+    for (;;) {
+        QueryPerformanceCounter(&q);
+        g_ms_now = (unsigned long)(q.QuadPart * 1000 / qf.QuadPart); /* 0 for one ms every 49 days: QPC then */
+        if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, INFINITE);
+        else Sleep(1);
+    }
+}
+
 void dpc_start(void) {
+    CloseHandle(CreateThread(NULL, 64 * 1024, ms_clock, NULL, 0, NULL));
     thread_env_init(&g_dpc_ctx, 64 * 1024, 0);
     M8(g_dpc_ctx.fs_base + 0x24) = 2; /* DISPATCH_LEVEL */
     if (!CreateThread(NULL, 1 << 20, dpc_proc, NULL, 0, NULL)) {
@@ -860,6 +909,11 @@ static uint32_t set_timer(uint32_t timer, uint32_t lo, uint32_t hi, uint32_t per
     g_timers[i].timer = timer;
     g_timers[i].due = due_ms(lo, hi);
     g_timers[i].period = period;
+    static int log = -1, logged;
+    if (log < 0) log = getenv("TIMERLOG") != NULL; /* the first 80 timers set: due, period, DPC and who set it */
+    if (log && logged++ < 80)
+        fprintf(stderr, "[timer] %08X due in %lld ms, period %u ms, DPC %08X, set in %08X\n", timer,
+                (long long)(g_timers[i].due - GetTickCount64()), period, dpc, t_ctx ? t_ctx->last_fn : 0);
     return was;
 }
 static uint32_t k_KeSetTimer(X86Ctx *c, const uint32_t *a) { return set_timer(a[0], a[1], a[2], 0, a[3]); }

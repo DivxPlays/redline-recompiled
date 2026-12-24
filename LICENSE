@@ -21,5 +21,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 This licence covers Redline Recompiled's own code and documentation. The files
-under third_party/ keep their own licences, and Forza Motorsport itself
-(Microsoft's) is neither included nor licensed here.
+under third_party/ keep their own licences, the FSR 1 shaders in
+runtime/render.c are a port of AMD's (third_party/fsr1-LICENSE.txt), and Forza
+Motorsport itself (Microsoft's) is neither included nor licensed here.

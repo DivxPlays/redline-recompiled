@@ -111,8 +111,23 @@ XInputSetState
 0x35B040 ForzaMainMenu
 0x98230 ForzaScreenSwitch
 0x597E0 ForzaHumanControls
+0x121110 ForzaRowChosen
+0xD2550 ForzaCameraFov
+0x1E3290 ForzaObjectShown
+0x1FA7B0 ForzaCarSize
 0xB0A50 ForzaCarDrivers
+0xD9950 ForzaCameras
+0xD3240 ForzaChaseCamera
+0xD6510 ForzaHoodCamera
 Lock2DSurface
+# the player's own music (runtime/music.c)
+0x265CDF XFindFirstSoundtrack
+0x265CC0 XFindNextSoundtrack
+0x265D96 XGetSoundtrackSongInfo
+0x265FBE XOpenSoundtrackSong
+0x411E76 WmaCreateDecoder
+0x77450 ForzaAudioSave
+0x774A0 ForzaAudioLoad
 # Bink: cutscene upscaling (runtime/hle_bink.c)
 0x3ACF90 BinkCopyToBuffer
 0x3A99B0 BinkWrapperOpen

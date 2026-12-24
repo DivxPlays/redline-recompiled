@@ -11,8 +11,10 @@ Usage: python tools/fetch_sdks.py   (tools/build.py runs it when they are missin
   it from NVIDIA's and AMD's GitHub releases at pinned tags, and every file is checked against its SHA-256 below.
 """
 import hashlib
+import http.client
 import os
 import sys
+import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,6 +50,23 @@ def sha256(path):
     return h.hexdigest()
 
 
+def download(url, dest, tries=3):
+    """to dest, whole or not at all; a server silent for a minute counts as a failed try"""
+    for n in range(1, tries + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r, open(dest + ".part", "wb") as f:
+                while block := r.read(1 << 20):
+                    f.write(block)
+            if r.length:  # what is still to come: Python takes a connection that drops for the end
+                raise http.client.IncompleteRead(b"", r.length)
+            break
+        except (OSError, http.client.HTTPException) as e:
+            if n == tries:
+                sys.exit(f"{os.path.basename(dest)} could not be downloaded ({e}). Check the internet connection, then try again: {url}")
+            time.sleep(n)
+    os.replace(dest + ".part", dest)
+
+
 def main():
     record = "--record" in sys.argv  # print the hashes of what is there, to pin them here
     for url, rel, want in FILES:
@@ -55,10 +74,7 @@ def main():
         if not os.path.exists(dest):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             print(f"downloading {url}", flush=True)
-            with urllib.request.urlopen(url, timeout=120) as r, open(dest + ".part", "wb") as f:
-                while block := r.read(1 << 20):
-                    f.write(block)
-            os.replace(dest + ".part", dest)
+            download(url, dest)
         got = sha256(dest)
         if record:
             print(f'    ("{url}", "{rel}", "{got}"),')

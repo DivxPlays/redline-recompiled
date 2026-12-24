@@ -596,9 +596,20 @@ def write_if_changed(path, text):
         f.write(text)
 
 
+def load_json(path):
+    """An analysis file. One cut short (versions before 0.4.0, stopped while writing it) goes: the next build makes it."""
+    with open(path) as f:
+        text = f.read()
+    try:
+        return json.loads(text)
+    except ValueError:
+        os.remove(path)
+        sys.exit(f"{path} was cut short when an earlier build stopped, so it was removed. Press Try again: it is made again.")
+
+
 def load_hle(path, symbols_json):
     """HLE list: one function per line, `Name` (looked up in the symbol scan) or `0xVA Name`; # comments."""
-    names = {s["name"]: s["va"] for s in json.load(open(symbols_json))["symbols"]} if symbols_json else {}
+    names = {s["name"]: s["va"] for s in load_json(symbols_json)["symbols"]} if symbols_json else {}
     hle = {}
     for line in open(path):
         line = line.split("#")[0].split()
@@ -627,7 +638,7 @@ def main():
     only = {int(v, 16) for v in opts["--only"].split(",")} if "--only" in opts else None
     hle = load_hle(opts["--hle"], opts.get("--symbols")) if "--hle" in opts else {}
     img = Image(xbe)
-    funcs = json.load(open(funcs_json))
+    funcs = load_json(funcs_json)
     entries = {f["entry"] for f in funcs}
     # a replaced function needs an entry even if discovery never reached it (e.g. only called via the API)
     funcs += [{"entry": va, "blocks": [], "jump_tables": []} for va in sorted(hle) if va not in entries]

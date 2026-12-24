@@ -67,29 +67,85 @@ static const char *name(DWORD64 fn) {
     return mod;
 }
 
-/* one sample of a suspended thread: every distinct function on its stack gets an inclusive hit, the top one a self hit */
-static void sample(HANDLE th, int t) {
+/* the thread's stack, from its TEB */
+static int stack_of(HANDLE th, DWORD64 *lo, DWORD64 *hi) {
+    typedef LONG(WINAPI * NtQIT)(HANDLE, int, PVOID, ULONG, PULONG);
+    static NtQIT query;
+    struct {
+        LONG status;
+        NT_TIB *teb;
+        HANDLE pid, tid;
+        ULONG_PTR affinity;
+        LONG priority, base;
+    } tbi;
+    if (!query) query = (NtQIT)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    if (!query || query(th, 0 /* ThreadBasicInformation */, &tbi, sizeof tbi, NULL) < 0 || !tbi.teb) return 0;
+    *lo = (DWORD64)tbi.teb->StackLimit, *hi = (DWORD64)tbi.teb->StackBase;
+    return *lo < *hi;
+}
+
+/* a suspended thread's return addresses, unwound by the x64 unwind data; the walk stops where it would leave the
+ * thread's stack (under Proton a thread stopped in a system call can hold frame registers that point nowhere: the
+ * unwind read address 0 and the game stopped) */
+/* under Wine, the modules a walk may unwind through: the game's and DXVK's (plain unwind data). Wine's own (ntdll,
+ * win32u and the like) have system call stubs whose unwinding read address 0 and stopped the game */
+static int unwindable(DWORD64 rip) {
+    static int wine = -1;
+    static DWORD64 lo[4], hi[4];
+    if (wine < 0) {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        static const char *const ok[4] = {NULL, "forza_recomp.dll", "d3d11.dll", "dxgi.dll"};
+        wine = nt && GetProcAddress(nt, "wine_get_version");
+        for (int i = 0; i < 4 && wine; i++) {
+            HMODULE m = GetModuleHandleA(ok[i]);
+            if (!m) continue;
+            IMAGE_NT_HEADERS *h = (IMAGE_NT_HEADERS *)((BYTE *)m + ((IMAGE_DOS_HEADER *)m)->e_lfanew);
+            lo[i] = (DWORD64)m, hi[i] = lo[i] + h->OptionalHeader.SizeOfImage;
+        }
+    }
+    if (!wine) return 1;
+    for (int i = 0; i < 4; i++)
+        if (rip >= lo[i] && rip < hi[i]) return 1;
+    return 0;
+}
+
+static int walk(HANDLE th, DWORD64 *pcs, int max) {
     CONTEXT ctx = {.ContextFlags = CONTEXT_FULL};
-    DWORD64 seen[64];
+    DWORD64 lo, hi;
     int n = 0;
-    if (!GetThreadContext(th, &ctx)) return;
-    for (int d = 0; d < 64 && ctx.Rip; d++) {
+    if (!GetThreadContext(th, &ctx) || !stack_of(th, &lo, &hi)) return 0;
+    while (n < max && ctx.Rip) {
+        pcs[n++] = ctx.Rip;
+        if (ctx.Rsp < lo || ctx.Rsp + 8 > hi || !unwindable(ctx.Rip)) break;
         DWORD64 base;
         PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &base, NULL);
-        DWORD64 fn = f ? base + f->BeginAddress : ctx.Rip;
+        if (!f) { /* leaf without unwind data: the return address is on top of the stack */
+            ctx.Rip = *(DWORD64 *)ctx.Rsp, ctx.Rsp += 8;
+            continue;
+        }
+        if (f->UnwindData & 1) break; /* chained through another entry: not followed */
+        int fr = ((const BYTE *)(base + f->UnwindData))[3] & 15; /* UNWIND_INFO's frame register (0: none) */
+        if (fr && ((&ctx.Rax)[fr] < lo || (&ctx.Rax)[fr] >= hi)) break;
+        void *handler_data;
+        DWORD64 frame;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, f, &ctx, &handler_data, &frame, NULL);
+    }
+    return n;
+}
+
+/* one sample of a suspended thread: every distinct function on its stack gets an inclusive hit, the top one a self hit */
+static void sample(HANDLE th, int t) {
+    DWORD64 pcs[64], seen[64];
+    int depth = walk(th, pcs, 64), n = 0;
+    for (int d = 0; d < depth; d++) {
+        DWORD64 base;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(pcs[d], &base, NULL);
+        DWORD64 fn = f ? base + f->BeginAddress : pcs[d];
         Slot *s = slot(fn);
         if (!d) s->self++;
         int k;
         for (k = 0; k < n && seen[k] != fn; k++) {}
         if (k == n) seen[n++] = fn, s->incl++, tslot_hit(fn, t);
-        if (!f) { /* leaf without unwind data: the return address is on top of the stack */
-            ctx.Rip = *(DWORD64 *)ctx.Rsp;
-            ctx.Rsp += 8;
-            continue;
-        }
-        void *handler_data;
-        DWORD64 frame;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, f, &ctx, &handler_data, &frame, NULL);
     }
 }
 
@@ -113,20 +169,7 @@ void profile_stacks(const char *const *names, int n) {
         DWORD64 pcs[24];
         int depth = 0;
         if (want && SuspendThread(th) != (DWORD)-1) { /* the walk allocates nothing: the thread may hold the heap lock */
-            CONTEXT ctx = {.ContextFlags = CONTEXT_FULL};
-            if (GetThreadContext(th, &ctx))
-                for (; depth < 24 && ctx.Rip; depth++) {
-                    pcs[depth] = ctx.Rip;
-                    DWORD64 base;
-                    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &base, NULL);
-                    if (!f) {
-                        ctx.Rip = *(DWORD64 *)ctx.Rsp, ctx.Rsp += 8;
-                        continue;
-                    }
-                    void *hd;
-                    DWORD64 frame;
-                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, f, &ctx, &hd, &frame, NULL);
-                }
+            depth = walk(th, pcs, 24);
             ResumeThread(th);
             fprintf(stderr, "[stall] %s:", tname);
             for (int d = 0; d < depth; d++) fprintf(stderr, " %s;", name(pcs[d]));

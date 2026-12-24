@@ -1,9 +1,9 @@
 """Incremental build: runtime/*.c -> build/redline.exe (no game code), recomp/*.c -> build/forza_recomp.dll (the
 lifted game, which the exe loads; x86.h).
 
-A source is recompiled when its .obj is missing or older than the source or a header it depends on
-(lifted code: runtime/x86.h and recomp/funcs.h; runtime code: runtime/*.h). Stale files compile in one parallel
-cl /MP run.
+A source is recompiled when its .obj is missing or was made from another text of the source or of a header it depends
+on (lifted code: runtime/x86.h and recomp/funcs.h; runtime code: runtime/*.h), or with other flags or another zig.
+Stale files compile in one parallel cl /MP run.
 
 With --zig it builds with zig (clang, lld, mingw-w64 and Windows' own C runtime: nothing to install), from
 build/tools/ (the launcher fetches it); players' builds use it, Visual Studio is for development.
@@ -16,6 +16,7 @@ Usage: python tools/build.py              the game (build/redline.exe and build/
 import concurrent.futures
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import re
@@ -83,13 +84,38 @@ def msvc_env():
     return env
 
 
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
 def stale(sources, obj_dir, deps, ext=".obj"):
-    newest_dep = max((os.path.getmtime(d) for d in deps), default=0)
+    """The sources to compile: with no object, or one made from something else, as obj_dir/made_from.json tells. Not by
+    file times: a release's files carry its time, which can be older than the player's last build, and the old objects
+    then passed for the new version's. They go before the new note is written, so that after a build stopped part way
+    the missing ones are what is left to compile, and none of an older version can be linked."""
+    note = os.path.join(obj_dir, "made_from.json")
+    try:
+        with open(note) as f:
+            made = json.load(f)
+    except (OSError, ValueError):  # none (0.3.0 and before), or not whole
+        made = {}
+    common = [os.path.basename(os.path.dirname(ZIG)), CFLAGS, ZIG_FLAGS, *map(digest, sorted(deps))]
+    common = hashlib.sha256(repr(common).encode()).hexdigest()
     out = []
     for src in sources:
-        obj = os.path.join(obj_dir, os.path.splitext(os.path.basename(src))[0] + ext)
-        if not os.path.exists(obj) or os.path.getmtime(obj) < max(os.path.getmtime(src), newest_dep):
+        name = os.path.splitext(os.path.basename(src))[0] + ext
+        obj, of = os.path.join(obj_dir, name), digest(src) + common
+        # older than its source: a commit from before these notes was built in between (with Visual Studio)
+        if made.get(name) != of or not os.path.exists(obj) or os.path.getmtime(obj) < os.path.getmtime(src):
             out.append(src)
+            if os.path.exists(obj):
+                os.remove(obj)
+        made[name] = of
+    if out:
+        with open(note + ".part", "w") as f:
+            json.dump(made, f)
+        os.replace(note + ".part", note)
     return out
 
 
@@ -138,7 +164,8 @@ def exports():
 
 def sdks():
     if not all(os.path.exists(f) for f in SDK_DLLS + ["third_party/dlss/lib/nvsdk_ngx_s.lib"]):
-        subprocess.run([sys.executable, "tools/fetch_sdks.py"], check=True)
+        if subprocess.run([sys.executable, "tools/fetch_sdks.py"]).returncode:
+            sys.exit(1)  # its last line says why, and is the launcher's headline: no traceback after it
 
 
 def copy_dlls():
@@ -146,7 +173,8 @@ def copy_dlls():
     shutil.copy2("third_party/SDL3/lib/SDL3.dll", "build/SDL3.dll")
     for dll in SDK_DLLS:
         dest = os.path.join("build", os.path.basename(dll))
-        if not os.path.exists(dest) or os.path.getmtime(dest) < os.path.getmtime(dll):
+        # !=, not <: a copy gets the DLL's time last, so one cut short by a stop has a newer time (and the full size)
+        if not os.path.exists(dest) or os.path.getmtime(dest) != os.path.getmtime(dll):
             shutil.copy2(dll, dest)
 
 
@@ -179,9 +207,10 @@ def game(env):
         print(f"compiling {len(todo)} of {len(recomp)} recomp files")
         # /Zi: line info maps a host crash address back to the lifted line and its guest-address comment
         run(["cl", *CFLAGS, "/DGAME_DLL", "/Zi", "/FS", "/Fobuild\\recomp\\", "/Fdbuild\\recomp\\", *todo], env)
-    if todo or not os.path.exists(dll) or os.path.getmtime(dll) < os.path.getmtime("build/redline.lib"):
-        run(["link", "/nologo", "/DLL", "/DEBUG", f"/out:{dll}", *glob.glob("build/recomp/*.obj"),
-             "build/redline.lib"], env)
+    parts = [*glob.glob("build/recomp/*.obj"), "build/redline.lib"]
+    # not only after compiling: a build stopped before this link has nothing left to compile
+    if not os.path.exists(dll) or os.path.getmtime(dll) < max(map(os.path.getmtime, parts)):
+        run(["link", "/nologo", "/DLL", "/DEBUG", f"/out:{dll}", *parts], env)
     print("built build\\forza_recomp.dll")
 
 
@@ -220,16 +249,19 @@ def zig_compile(sources, obj_dir, flags):
 def zig_runtime():
     """build/redline.exe and build/redline.lib with zig: no Visual Studio, and Windows' own C runtime"""
     sdks()
-    for d in ("build/zig/runtime", "build/zig/stubs"):
+    # the objects are in rt and game, not in 0.3.0's folders: its build.py keeps no note of what it compiles (stale)
+    for old in ("build/zig/runtime", "build/zig/recomp"):
+        shutil.rmtree(old, ignore_errors=True)
+    for d in ("build/zig/rt", "build/zig/stubs"):
         os.makedirs(d, exist_ok=True)
-    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("runtime/*.cpp")), "build/zig/runtime",
+    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("runtime/*.cpp")), "build/zig/rt",
                  glob.glob("runtime/*.h"), ".o")
     if todo:
-        zig_compile(todo, "build/zig/runtime", [])
+        zig_compile(todo, "build/zig/rt", [])
     for lib in NGX_DEFAULTLIBS:  # empty: what NGX takes from them is in msvc_shim.c
         if not os.path.exists(f"build/zig/stubs/{lib}"):
             zig(["ar", "rcs", f"build/zig/stubs/{lib}"])
-    zig(["c++", "-target", "x86_64-windows-gnu", "-g", "-o", "build/redline.exe", *sorted(glob.glob("build/zig/runtime/*.o")),
+    zig(["c++", "-target", "x86_64-windows-gnu", "-g", "-o", "build/redline.exe", *sorted(glob.glob("build/zig/rt/*.o")),
          exports(), "launcher/redline.rc", "third_party/SDL3/lib/SDL3.lib", "third_party/dlss/lib/nvsdk_ngx_s.lib",
          "-Lbuild/zig/stubs", *ZIG_LIBS, "-Wl,--subsystem,windows"])
     zig(["dlltool", "-d", "build/redline.def", "-l", "build/redline.lib", "-D", "redline.exe", "-m", "i386:x86-64"])
@@ -239,16 +271,16 @@ def zig_runtime():
 
 def zig_game():
     """build/forza_recomp.dll with zig"""
-    os.makedirs("build/zig/recomp", exist_ok=True)
+    os.makedirs("build/zig/game", exist_ok=True)
     recomp = sorted(glob.glob("recomp/*.c"))
-    todo = stale(recomp, "build/zig/recomp", ["runtime/x86.h", "recomp/funcs.h"], ".o")
+    todo = stale(recomp, "build/zig/game", ["runtime/x86.h", "recomp/funcs.h"], ".o")
     dll = "build/forza_recomp.dll"
     if todo:
         print(f"compiling {len(todo)} of {len(recomp)} recomp files, {jobs()} at a time")
-        zig_compile(todo, "build/zig/recomp", ["-DGAME_DLL"])
+        zig_compile(todo, "build/zig/game", ["-DGAME_DLL"])
     if todo or not os.path.exists(dll) or os.path.getmtime(dll) < os.path.getmtime("build/redline.lib"):
         zig(["cc", "-target", "x86_64-windows-gnu", "-shared", "-g", "-o", dll,
-             *sorted(glob.glob("build/zig/recomp/*.o")), "build/redline.lib"])
+             *sorted(glob.glob("build/zig/game/*.o")), "build/redline.lib"])
     print("built build\\forza_recomp.dll")
 
 

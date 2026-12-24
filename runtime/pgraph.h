@@ -75,12 +75,24 @@ void pgraph_surface(Surface *s);
 void pgraph_attr(const Draw *d, uint32_t vertex, int a, float out[4]); /* attribute a of vertex (as indices name it) */
 uint32_t nv2a_dma_addr(uint32_t ctx, uint32_t offset);
 
-int vsh_generate(const uint32_t (*prog)[4], int start, char *dst, size_t cap, int mv); /* mv: run it on last frame's constants too */
+/* vf: each attribute's format as the vertex shader reads it, NV2A type | size << 4 (size 0: vk), | VF_ALIGNED when its
+ * dwords lie on dwords in the vertex ring (render.c); a vertex shader is written for those */
+#define VF_ALIGNED 0x100
+#define VSH_FIXED_INPUTS 0x1E19u /* the attributes vsh_fixed reads: 0, 3, 4 and 9 to 12 */
+int vsh_generate(const uint32_t (*prog)[4], int start, const uint32_t *vf, char *dst, size_t cap, int mv); /* mv: run it on last frame's constants too */
 void vsh_position(const uint32_t (*prog)[4], int start, const float (*c)[4], const float (*v)[4], float pos[4]); /* on the CPU */
 void vsh_selftest(void);
-void vsh_fixed(char *dst, size_t cap, int mv);
-void psh_generate(const uint32_t *k, char *dst, size_t cap, int mv); /* mv: a second target, the motion */
-uint64_t vsh_key(const uint32_t (*prog)[4], int start); /* hash of exactly what the generators read */
+void vsh_fixed(const uint32_t *vf, char *dst, size_t cap, int mv);
+/* psh_generate's mode: a second target, the motion; with HDR, light past white kept: of a 3D draw into the scene (its
+ * last sum), or of the scene's way into the frame (what it reads too); and what a draw reads cut off at white */
+enum { PS_MOTION = 1, PS_SCENE = 2, PS_FRAME = 4, PS_READ = 8 };
+void psh_generate(const uint32_t *k, char *dst, size_t cap, int mode);
+uint64_t vsh_key(const uint32_t (*prog)[4], int start); /* hash of the program the generators read (render.c adds vf) */
+uint32_t vsh_inputs(const uint32_t (*prog)[4], int start); /* a mask of the attributes it may read */
+int vsh_length(const uint32_t (*prog)[4], int start);       /* the instructions it runs, to FINAL */
+const char *shaders_stamp(void);                             /* when shaders.c was compiled */
+#define PSH_METHODS 49
+int psh_methods(uint32_t *m); /* the PSH_METHODS Kelvin methods psh_generate reads */
 uint64_t psh_key(const uint32_t *k);
 
 /* how a texture unit is sampled, from its NV097_SET_TEXTURE_FORMAT: a depth format is a shadow map (compared, not
@@ -102,7 +114,7 @@ typedef struct {
     uint8_t *level[6 * 13];   /* D3D11 subresource order: face * levels + level */
     uint32_t pitch[6 * 13], slice[6 * 13];
 } TexImage;
-int texture_decode(const TexDesc *t, TexImage *img); /* 0 if the format is not supported yet */
+int texture_decode(const TexDesc *t, TexImage *img); /* 0: a format not supported yet, or out of memory */
 uint32_t swizzle(uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d); /* texel's index */
 uint32_t texture_guest_size(const TexDesc *t);       /* bytes of guest memory the texture spans */
 void texture_free(TexImage *img);
@@ -111,4 +123,5 @@ void texture_selftest(void);
 
 /* render.c */
 void render_draw(const Draw *d);
+int render_is_screen(uint32_t addr);
 void render_clear(const Surface *s, uint32_t flags, uint32_t argb, uint32_t zstencil, int x0, int y0, int x1, int y1);

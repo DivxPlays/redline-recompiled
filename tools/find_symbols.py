@@ -160,7 +160,9 @@ def main(xbe, pp_dir, def_path, out):
 
     result = sorted(found.values(), key=lambda f: f["va"])
     variables = {k: v for k, v in known.items() if k in DERIVE}
-    json.dump({"symbols": result, "derived": variables}, open(out, "w"), indent=1)
+    with open(out + ".part", "w") as f:  # whole or not at all: the launcher makes it only when it is not there
+        json.dump({"symbols": result, "derived": variables}, f, indent=1)
+    os.replace(out + ".part", out)
     by_lib = {}
     for f in result:
         by_lib[f["lib"]] = by_lib.get(f["lib"], 0) + 1

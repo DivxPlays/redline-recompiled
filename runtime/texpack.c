@@ -212,8 +212,8 @@ void texpack_init(ID3D11Device *dev, int enabled, int dump) {
     strcpy(slash ? slash + 1 : g_root, "textures");
     g_files = calloc(MAX_FILES * 2, sizeof *g_files);
     scan(g_root, -1, 1);
-    static const char *const devices[] = {"keyboard", "xbox", "playstation", "other"}; /* DEV_* order */
-    for (int d = 0; d < 4; d++) {
+    static const char *const devices[] = {"keyboard", "xbox", "playstation", "other", "steamdeck"}; /* DEV_* order */
+    for (int d = 0; d < 5; d++) {
         char dir[MAX_PATH];
         snprintf(dir, sizeof dir, "%s\\icons\\%s", g_root, devices[d]);
         scan(dir, d, 0);
@@ -307,7 +307,7 @@ int texpack_get(uint64_t key, int device, ID3D11ShaderResourceView **srv, DWORD 
 
 int texpack_has_device_icons(uint64_t key) {
     if (!g_nfiles) return 0;
-    for (int d = 0; d < 4; d++)
+    for (int d = 0; d < 5; d++)
         if (slot(key, d)->path) return 1;
     return 0;
 }

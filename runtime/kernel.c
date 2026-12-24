@@ -70,7 +70,7 @@ static uint32_t k_HalInitiateShutdown(X86Ctx *c, const uint32_t *a) {
 }
 static uint32_t k_KeBugCheck(X86Ctx *c, const uint32_t *a) {
     fprintf(stderr, "KeBugCheck(%08X)\n", a[0]);
-    exit(2);
+    fatal_exit(2);
 }
 
 /* ---------------- IRQL ---------------- */
@@ -99,6 +99,15 @@ static uint32_t k_NtAllocateVirtualMemory(X86Ctx *c, const uint32_t *a) {
     if (want) { /* committing inside a region we already handed out: memory is always committed */
         M32(a[2]) = size;
         return STATUS_SUCCESS;
+    }
+    if (a[3] == 0x2000 && size > 0x100000) { /* MEM_RESERVE: refused when it can't fit, so that XAPI's heap, which
+                                              * doubles its reservations, halves this one and tries again (0026BCDA) */
+        uint32_t live, top, free_bytes, largest;
+        guest_heap_stats(&live, &top, &free_bytes, &largest);
+        if (top + 0x10000 + size > GUEST_RAM_END && largest < size + 0x10000) {
+            fprintf(stderr, "[k] no room to reserve %X\n", size);
+            return 0xC0000017u; /* STATUS_NO_MEMORY */
+        }
     }
     /* 64 KiB-aligned as on the Xbox, where that costs only address space; here each 4 KiB VirtualAlloc leaves a 60 KiB
      * hole. Page-aligned cut a 720p race load's heap top by 24 MB but crashed in 0027D540 (NOTES, GitHub #17) */
@@ -587,7 +596,7 @@ void kernel_call(X86Ctx *c, uint32_t ord) {
     if (!g_kfns[ord]) {
         fprintf(stderr, "UNIMPLEMENTED kernel export %u %s (args %08X %08X %08X %08X %08X %08X)\n", ord, e->name,
                 a[0], a[1], a[2], a[3], a[4], a[5]);
-        exit(4);
+        fatal_exit(4);
     }
     tick();
     c->eax = g_kfns[ord](c, a);

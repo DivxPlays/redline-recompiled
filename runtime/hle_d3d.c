@@ -16,11 +16,11 @@ extern GuestFn o_003C2A52; /* lifted original */
 
 /* CMiniport::CreateCtxDmaObject(id, class, base, limit, pObject) (thiscall): tell the push buffer interpreter
  * where each DMA context points, then run the original. Class 0x3D is an in-memory DMA object. D3D sizes its
- * memory contexts for a 128 MiB devkit (limit 0x07FFAFFF, below the GPU's instance memory); with more guest RAM
- * (VIDEOMODE 1080) they reach all of it, as D3D's offsets already do. */
+ * memory contexts for a 128 MiB devkit (limit 0x07FFAFFF, below the GPU's instance memory); here they reach all of
+ * guest RAM, as D3D's offsets already do. */
 void hle_CMiniport_CreateCtxDmaObject(X86Ctx *c) {
     uint32_t limit = ARG(3);
-    if (limit == 0x07FFAFFF && GUEST_RAM_END > 0x08000000) limit = GUEST_RAM_END - 1;
+    if (limit == 0x07FFAFFF) limit = GUEST_RAM_END - 1;
     nv2a_dma_object(ARG(0), ARG(1), ARG(2), limit);
     o_003C2A52(c);
 }

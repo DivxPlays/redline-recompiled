@@ -37,7 +37,7 @@ static const char *g_common =
     "  float4 factor0[8], factor1[8];\n"
     "  float4 fogcolor, alpharef, final0, final1; /* alpharef: x the reference; w-buffered: y, z the polygon offset's\n"
     "                                              slope factor (per host pixel) and bias (depth units) */\n"
-    "  float4 ui;            /* ULTRAWIDE's 2D: screen-space positions (w 1; z > 0: all) are squeezed across by x about y */\n"
+    "  float4 ui;            /* ULTRAWIDE's 2D: screen-space positions (w 1; z > 0: all) are squeezed across by x about y; w: no anti-aliasing */\n"
     "  uint4 va[16];         /* vertex attributes: x NV2A type | size << 4 (size 0: vk's value), y stride, z vertex 0's\n"
     "                          byte in vb (signed) */\n"
     "  float4 vk[16];\n"
@@ -64,41 +64,72 @@ static const char *g_common =
 
 /* ---------------- vertex programs ---------------- */
 
-/* The vertex arrays' own bytes (render.c vertex_upload): each attribute decoded as pgraph.c decode_attr does, so the
+/* The vertex arrays' own bytes (render.c vertex_upload), each attribute decoded as pgraph.c decode_attr does, so the
  * CPU only passes the elements on. vld reads a dword at any byte. */
 static const char *g_vsh_fetch =
     "ByteAddressBuffer vb : register(t0);\n"
     "uint vld(uint at) { uint s = (at & 3) * 8, w = vb.Load(at & ~3u);\n"
-    "  return s ? (w >> s) | (vb.Load((at & ~3u) + 4) << (32 - s)) : w; }\n"
-    "float4 vfetch(uint a, uint n) {\n"
-    "  uint t = va[a].x & 15, size = (va[a].x >> 4) & 15, at = (uint)((int)va[a].z + (int)(n * va[a].y));\n"
-    "  if (!size) return vk[a];\n"
-    "  float4 r = float4(0, 0, 0, 1);\n"
-    "  [branch] if (t == 2) { [unroll] for (uint i = 0; i < 4; i++) if (i < size) r[i] = asfloat(vld(at + 4 * i)); }\n"
-    "  else if (t == 1 || t == 5) { [unroll] for (uint i = 0; i < 4; i++) if (i < size) {\n"
-    "    float h = (float)((int)(vld(at + 2 * i) << 16) >> 16); r[i] = t == 1 ? h / 32767 : h; } }\n"
-    "  else if (t == 6) { uint w = vld(at); r.xyz = float3(int3(w << 21, w << 10, w) >> int3(21, 21, 22)) / float3(1023, 1023, 511); }\n"
-    "  else { uint w = vld(at); [unroll] for (uint i = 0; i < 4; i++) if (i < size) r[i] = ((w >> (8 * i)) & 255) / 255.0;\n"
-    "    if (t == 0 && size == 4) r.xyz = r.zyx; } /* D3DCOLOR: B, G, R, A */\n"
-    "  return r;\n}\n";
+    "  return s ? (w >> s) | (vb.Load((at & ~3u) + 4) << (32 - s)) : w; }\n";
+
+/* Attribute i into v_i, written for its format: f is its NV2A type | size << 4 (size 0: vk's value), | VF_ALIGNED when
+ * every dword it reads lies on a dword in vb (render.c). One fetch for every format (a branch over the type at run
+ * time, each type's loads inlined per attribute) took ~70 ms to compile a vertex shader, Proton's compiler ~420 ms;
+ * written for its own format, ~20. Types 0, 1, 2, 4, 5 and 6 come raw (pgraph.c); the others arrive decoded, float 4. */
+static void vfetch(Str *s, int i, uint32_t f) {
+    uint32_t t = f & 15, size = (f >> 4) & 15, n = size > 4 ? 4 : size, al = f & VF_ALIGNED;
+    const char *ld = al ? "vb.Load" : "vld";
+    if (!n) {
+        out(s, "  float4 v_%d = vk[%d];\n", i, i);
+        return;
+    }
+    out(s, "  float4 v_%d = float4(0, 0, 0, 1);\n  { uint at = (uint)((int)va[%d].z + (int)(vid * va[%d].y));", i, i, i);
+    if (t == 2) /* one dword each: vb.Load2/3/4 as Proton's compiler writes them stop DXVK (an assertion, the game gone) */
+        for (uint32_t c = 0; c < n; c++) out(s, " v_%d.%c = asfloat(%s(at + %u));", i, "xyzw"[c], ld, 4 * c);
+    else if (t == 1 || t == 5) /* shorts (1 normalised); aligned, two to a dword, the low half first */
+        for (uint32_t c = 0; c < n; c++)
+            out(s, " v_%d.%c = (float)((int)(%s(at + %u) << %d) >> 16)%s;", i, "xyzw"[c], ld, al ? 4 * (c / 2) : 2 * c,
+                al && (c & 1) ? 0 : 16, t == 1 ? " / 32767" : "");
+    else if (t == 6) /* CMP: 11:11:10, signed normalised */
+        out(s, " uint w = %s(at); v_%d.xyz = float3(int3(w << 21, w << 10, w) >> int3(21, 21, 22)) / float3(1023, 1023, 511);",
+            ld, i);
+    else { /* unsigned bytes, normalised; four D3DCOLOR ones (type 0) are B, G, R, A */
+        out(s, " uint w = %s(at);", ld);
+        for (uint32_t c = 0; c < n; c++)
+            out(s, " v_%d.%c = ((w >> %u) & 255) / 255.0;", i, "xyzw"[c], 8 * (t == 0 && size == 4 && c < 3 ? 2 - c : c));
+    }
+    out(s, " }\n");
+}
+
+/* The program's registers, plain variables: Proton's compiler took ~3x as long with them as arrays, though only ever
+ * indexed by constants (the one relative index, a0, is into c) */
+static const char *g_vsh_locals =
+    "  float4 r_0 = 0, r_1 = 0, r_2 = 0, r_3 = 0, r_4 = 0, r_5 = 0, r_6 = 0, r_7 = 0, r_8 = 0, r_9 = 0, r_10 = 0, r_11 = 0;\n"
+    "  float4 o_0 = 0, o_1 = 0, o_2 = 0, o_3 = float4(0, 0, 0, 1), o_4 = float4(0, 0, 0, 1), o_5 = 0, o_6 = 0;\n"
+    "  float4 o_7 = float4(0, 0, 0, 1), o_8 = float4(0, 0, 0, 1), o_9 = 0, o_10 = 0, o_11 = 0, o_12 = 0;\n"
+    "  int a0 = 0;\n  float4 mac, ilu;\n";
 
 /* oPos is in screen space (post-divide x/y/z, w kept for perspective): map to clip space. Depth is z, or with
  * w-buffering (NV097_SET_CONTROL0 bit 16, the race scene's draws) w, which D3D scales so the far plane is the depth
  * buffer's maximum: linear in distance, as fine far away as near (z/w in 24 bits steps ~15 cm at 500 m, so decals
  * and shadows flickered on the road). With MV (the scene's draws while a temporal upscaler runs) the position a frame
  * ago comes from the program run on last frame's constants, both pass to the pixel shader unjittered, and the drawn
- * position gets the camera jitter */
+ * position gets the camera jitter.
+ * Without anti-aliasing D3D moves everything by 17/32 of a pixel, which the NV2A rounds to the pixel's middle: a flat
+ * draw from 0 fills the first column. Drawn larger, that is one to three host columns left out (the race showed beside
+ * the pause menu), so a flat draw's edge there goes to the border itself. With it D3D moves by 1/32, and 0.53125 is the
+ * right edge of an outline about 0 (Select Car's row) */
 static const char *g_vsh_epilogue =
     "  VOut vo;\n"
-    "  float w = o[0].w; if (w == 0 || isinf(w)) w = 1;\n"
-    "  if (ui.x != 1 && (w == 1 || ui.z > 0)) o[0].x = ui.y + (o[0].x - ui.y) * ui.x;\n"
-    "  float2 ndc = float2(o[0].x / surf.x * 2 - 1, 1 - o[0].y / surf.y * 2);\n"
-    "  float zd = (surf.w > 0 ? w : o[0].z) * surf.z;\n"
+    "  float w = o_0.w; if (w == 0 || isinf(w)) w = 1;\n"
+    "  if (w == 1 && ui.w > 0) o_0.xy = abs(o_0.xy - 0.53125) < 0.01 ? 0 : o_0.xy;\n"
+    "  if (ui.x != 1 && (w == 1 || ui.z > 0)) o_0.x = ui.y + (o_0.x - ui.y) * ui.x;\n"
+    "  float2 ndc = float2(o_0.x / surf.x * 2 - 1, 1 - o_0.y / surf.y * 2);\n"
+    "  float zd = (surf.w > 0 ? w : o_0.z) * surf.z;\n"
     "  vo.pos = float4(ndc * w, saturate(zd) * w, w); vo.wd = zd;\n"
-    "  vo.d0 = saturate(o[3]); vo.d1 = saturate(o[4]); vo.b0 = saturate(o[7]); vo.b1 = saturate(o[8]);\n"
-    "  vo.fog = o[5]; vo.t0 = o[9]; vo.t1 = o[10]; vo.t2 = o[11]; vo.t3 = o[12];\n"
+    "  vo.d0 = saturate(o_3); vo.d1 = saturate(o_4); vo.b0 = saturate(o_7); vo.b1 = saturate(o_8);\n"
+    "  vo.fog = o_5; vo.t0 = o_9; vo.t1 = o_10; vo.t2 = o_11; vo.t3 = o_12;\n"
     "#ifdef MV\n"
-    "  { float4 q = prev_pos(v); float pw = q.w; if (pw == 0 || isinf(pw)) pw = 1;\n"
+    "  { float4 q = pq; float pw = q.w; if (pw == 0 || isinf(pw)) pw = 1;\n"
     "    if (ui.x != 1 && (pw == 1 || ui.z > 0)) q.x = ui.y + (q.x - ui.y) * ui.x;\n"
     "    vo.mv0 = float4(vo.pos.xy, w, 0);\n"
     "    vo.mv1 = float4(float2(q.x / surf.x * 2 - 1, 1 - q.y / surf.y * 2) * pw, pw, 0);\n"
@@ -125,8 +156,8 @@ static void operand(Str *s, const uint32_t *in, int which) {
         reg = fld(in, 2, 0, 2) << 2 | fld(in, 3, 30, 2); mux = fld(in, 3, 28, 2);
     }
     out(s, "%s", neg ? "-" : "");
-    if (mux == MUX_R) out(s, reg == 12 ? "o[0]" : "r[%u]", reg); /* R12 reads back oPos */
-    else if (mux == MUX_V) out(s, "v[%u]", fld(in, 1, 9, 4)); /* inputs use the instruction's one V index */
+    if (mux == MUX_R) out(s, reg == 12 ? "o_0" : "r_%u", reg); /* R12 reads back oPos */
+    else if (mux == MUX_V) out(s, "v_%u", fld(in, 1, 9, 4)); /* inputs use the instruction's one V index */
     else if (fld(in, 3, 1, 1)) out(s, "c[clamp(a0 + %u, 0, 191)]", fld(in, 1, 13, 8)); /* A0X: relative */
     else out(s, "c[%u]", fld(in, 1, 13, 8));
     out(s, ".%c%c%c%c", swz[sx], swz[sy], swz[sz], swz[sw]);
@@ -137,7 +168,7 @@ static void mask(Str *s, uint32_t m) {
 }
 
 /* NV2A output register file: 0 oPos, 3 oD0, 4 oD1, 5 oFog, 6 oPts, 7 oB0, 8 oB1, 9..12 oT0..oT3 */
-int vsh_generate(const uint32_t (*prog)[4], int start, char *dst, size_t cap, int mv) {
+int vsh_generate(const uint32_t (*prog)[4], int start, const uint32_t *vf, char *dst, size_t cap, int mv) {
     static char body_buf[49152];
     Str s = {body_buf, 0, sizeof body_buf};
     int n = 0;
@@ -184,7 +215,7 @@ int vsh_generate(const uint32_t (*prog)[4], int start, char *dst, size_t cap, in
         }
         /* writes after all reads: temps, then outputs */
         if (macop && macop != 13 && mac_mask) {
-            out(&s, "r[%u]", out_r);
+            out(&s, "r_%u", out_r);
             mask(&s, mac_mask);
             out(&s, " = mac");
             mask(&s, mac_mask);
@@ -192,7 +223,7 @@ int vsh_generate(const uint32_t (*prog)[4], int start, char *dst, size_t cap, in
         }
         if (ilu && ilu_mask) {
             uint32_t rr = macop ? 1 : out_r; /* paired with any MAC op (even one writing only outputs), ILU goes to R1 */
-            out(&s, "r[%u]", rr);
+            out(&s, "r_%u", rr);
             mask(&s, ilu_mask);
             out(&s, " = ilu");
             mask(&s, ilu_mask);
@@ -202,7 +233,7 @@ int vsh_generate(const uint32_t (*prog)[4], int start, char *dst, size_t cap, in
             if (!orb) {
                 out(&s, "/* write to c[%u] not supported */ ", out_addr);
             } else if (out_addr < 13) {
-                out(&s, "o[%u]", out_addr);
+                out(&s, "o_%u", out_addr);
                 mask(&s, o_mask);
                 out(&s, " = %s", out_mux ? "ilu" : "mac");
                 mask(&s, o_mask);
@@ -213,27 +244,37 @@ int vsh_generate(const uint32_t (*prog)[4], int start, char *dst, size_t cap, in
         if (fld(in, 3, 0, 1)) break; /* FINAL */
     }
 
-    static const char *locals = "  float4 r[12] = (float4[12])0;\n  float4 o[13] = (float4[13])0;\n"
-                                "  o[3] = o[4] = o[7] = o[8] = float4(0, 0, 0, 1);\n  int a0 = 0;\n  float4 mac, ilu;\n";
     Str d = {dst, 0, cap};
-    out(&d, "%s%s%s", mv ? "#define MV 1\n" : "", g_common, g_vsh_fetch);
-    if (mv) { /* the same program on last frame's constants: only its position */
-        out(&d, "float4 prev_pos(float4 v[16]) {\n%s", locals);
+    out(&d, "%s%s%sVOut main(uint vid : SV_VertexID) {\n", mv ? "#define MV 1\n" : "", g_common, g_vsh_fetch);
+    /* only the attributes the program reads are fetched: all sixteen inlined took a shader ~160 ms to compile */
+    int used[16] = {0};
+    for (const char *p = body_buf; (p = strstr(p, "v_")) != NULL; p += 2)
+        if (p == body_buf || !(isalnum((unsigned char)p[-1]) || p[-1] == '_')) used[atoi(p + 2) & 15] = 1;
+    for (int i = 0; i < 16; i++)
+        if (used[i]) vfetch(&d, i, vf[i]);
+    out(&d, "%s%s", g_vsh_locals, body_buf);
+    if (mv) { /* the same program on last frame's constants, in a block of its own registers: only its position */
+        out(&d, "  float4 pq;\n  {\n%s", g_vsh_locals);
         for (const char *p = body_buf; *p; p++)
             if (p[0] == 'c' && p[1] == '[' && (p == body_buf || p[-1] == ' ' || p[-1] == '(' || p[-1] == '-'))
                 out(&d, "cp"), p++, out(&d, "[");
             else out(&d, "%c", *p);
-        out(&d, "  return o[0];\n}\n");
+        out(&d, "  pq = o_0;\n  }\n");
     }
-    /* only the attributes the program reads are fetched: all sixteen inlined took a shader ~160 ms to compile */
-    out(&d, "VOut main(uint vid : SV_VertexID) {\n  float4 v[16] = (float4[16])0;\n");
-    int used[16] = {0};
-    for (const char *p = body_buf; (p = strstr(p, "v[")) != NULL; p += 2)
-        if (p == body_buf || !(isalnum((unsigned char)p[-1]) || p[-1] == '_')) used[atoi(p + 2) & 15] = 1;
-    for (int i = 0; i < 16; i++)
-        if (used[i]) out(&d, "  v[%d] = vfetch(%d, vid);\n", i, i);
-    out(&d, "%s%s%s", locals, body_buf, g_vsh_epilogue);
+    out(&d, "%s", g_vsh_epilogue);
     return n;
+}
+
+/* the attributes a program may read (the generators fetch only those): any operand on the V mux, as operand() reads it */
+uint32_t vsh_inputs(const uint32_t (*prog)[4], int start) {
+    uint32_t m = 0;
+    for (int pc = start; pc < 136; pc++) {
+        const uint32_t *in = prog[pc];
+        if (fld(in, 2, 26, 2) == MUX_V || fld(in, 2, 11, 2) == MUX_V || fld(in, 3, 28, 2) == MUX_V)
+            m |= 1u << fld(in, 1, 9, 4);
+        if (fld(in, 3, 0, 1)) break; /* FINAL, as vsh_generate stops */
+    }
+    return m;
 }
 
 /* operand A, B or C of an instruction, as operand() writes it */
@@ -329,31 +370,40 @@ void vsh_selftest(void) { /* MAD oPos, v0.yxzw, c96, -c96: swizzle, the three mu
         fprintf(stderr, "runtime: vertex program self-test failed (%g %g %g %g)\n", p[0], p[1], p[2], p[3]);
 }
 
-uint64_t vsh_key(const uint32_t (*prog)[4], int start) {
+/* when this file was compiled: a new one may write other sources for the same inputs (render.c's cache clean-up) */
+const char *shaders_stamp(void) { return __DATE__ " " __TIME__; }
+
+/* how many instructions the program runs from start: to FINAL, as vsh_generate stops */
+int vsh_length(const uint32_t (*prog)[4], int start) {
     if (start >= 136) return 0;
     int end = start;
-    while (end < 135 && !fld(prog[end], 3, 0, 1)) end++; /* FINAL, as vsh_generate stops */
-    return hash_bytes(prog[start], (size_t)(end + 1 - start) * 16, (uint64_t)start + 1);
+    while (end < 135 && !fld(prog[end], 3, 0, 1)) end++;
+    return end + 1 - start;
+}
+
+uint64_t vsh_key(const uint32_t (*prog)[4], int start) {
+    int n = vsh_length(prog, start);
+    return n ? hash_bytes(prog[start], (size_t)n * 16, (uint64_t)start + 1) : 0;
 }
 
 /* Fixed-function transform: position through the composite matrix (which includes the viewport), then the
  * perspective divide the hardware does in this mode; colours and texture coordinates pass through.
  * shortcut: no lighting, texgen, texture matrices, skinning or fog; add them when a 3D fixed-function draw needs
  * them. Not yet seen in a running frame, so unverified. The caller puts the composite rows in c[0..3]. */
-void vsh_fixed(char *dst, size_t cap, int mv) {
+void vsh_fixed(const uint32_t *vf, char *dst, size_t cap, int mv) {
     Str s = {dst, 0, cap};
-    out(&s, "%s%s%s", mv ? "#define MV 1\n" : "", g_common, g_vsh_fetch);
-    if (mv)
-        out(&s, "float4 prev_pos(float4 v[16]) {\n"
-                "  float4 p = float4(dot(v[0], cp[0]), dot(v[0], cp[1]), dot(v[0], cp[2]), dot(v[0], cp[3]));\n"
-                "  if (p.w != 0 && !isinf(p.w)) p.xyz /= p.w;\n  return p;\n}\n");
-    out(&s, "VOut main(uint vid : SV_VertexID) {\n  float4 o[13] = (float4[13])0;\n  float4 v[16] = (float4[16])0;\n"
-            "  v[0] = vfetch(0, vid); v[3] = vfetch(3, vid); v[4] = vfetch(4, vid);\n"
-            "  v[9] = vfetch(9, vid); v[10] = vfetch(10, vid); v[11] = vfetch(11, vid); v[12] = vfetch(12, vid);\n"
-            "  float4 p = float4(dot(v[0], c[0]), dot(v[0], c[1]), dot(v[0], c[2]), dot(v[0], c[3]));\n"
+    out(&s, "%s%s%sVOut main(uint vid : SV_VertexID) {\n", mv ? "#define MV 1\n" : "", g_common, g_vsh_fetch);
+    for (int i = 0; i < 16; i++)
+        if (VSH_FIXED_INPUTS >> i & 1) vfetch(&s, i, vf[i]);
+    out(&s, "  float4 o_0 = 0, o_1 = 0, o_2 = 0, o_3 = 0, o_4 = 0, o_5 = 0, o_6 = 0, o_7 = 0, o_8 = 0, o_9 = 0, o_10 = 0;\n"
+            "  float4 o_11 = 0, o_12 = 0;\n"
+            "  float4 p = float4(dot(v_0, c[0]), dot(v_0, c[1]), dot(v_0, c[2]), dot(v_0, c[3]));\n"
             "  if (p.w != 0 && !isinf(p.w)) p.xyz /= p.w;\n"
-            "  o[0] = p; o[3] = o[7] = v[3]; o[4] = o[8] = v[4];\n"
-            "  o[9] = v[9]; o[10] = v[10]; o[11] = v[11]; o[12] = v[12];\n");
+            "  o_0 = p; o_3 = o_7 = v_3; o_4 = o_8 = v_4;\n"
+            "  o_9 = v_9; o_10 = v_10; o_11 = v_11; o_12 = v_12;\n");
+    if (mv)
+        out(&s, "  float4 pq = float4(dot(v_0, cp[0]), dot(v_0, cp[1]), dot(v_0, cp[2]), dot(v_0, cp[3]));\n"
+                "  if (pq.w != 0 && !isinf(pq.w)) pq.xyz /= pq.w;\n");
     out(&s, "%s", g_vsh_epilogue);
 }
 
@@ -363,6 +413,9 @@ void vsh_fixed(char *dst, size_t cap, int mv) {
 static const char *g_reg[16] = {"zero", "c0", "c1", "fog", "v0", "v1", "zero", "zero",
                                 "t0", "t1", "t2", "t3", "r0", "r1", "sum", "prod"};
 
+/* PS_FRAME (HDR): colours past 1 go through the combiners, which on the Xbox end at 1. Set by psh_generate */
+static int g_past_white;
+
 /* one 8-bit combiner input: [3:0] register, [4] alpha channel, [7:5] mapping */
 static void cinput(Str *s, uint32_t in, int alpha_portion, int final) {
     uint32_t reg = in & 15, use_alpha = (in >> 4) & 1, map = (in >> 5) & 7;
@@ -370,6 +423,10 @@ static void cinput(Str *s, uint32_t in, int alpha_portion, int final) {
     if (alpha_portion) snprintf(v, sizeof v, "%s.%s", g_reg[reg], use_alpha ? "a" : "b"); /* alpha: A or blue */
     else if (use_alpha) snprintf(v, sizeof v, "%s.aaa", g_reg[reg]);
     else snprintf(v, sizeof v, "%s.rgb", g_reg[reg]);
+    if (g_past_white && !alpha_portion && !use_alpha && !map) {
+        out(s, "max(%s, 0)", v);
+        return;
+    }
     if (final) { /* final combiner inputs only know identity and invert */
         out(s, map & 1 ? "(1 - saturate(%s))" : "saturate(%s)", v);
         return;
@@ -399,7 +456,7 @@ static void stage(Str *s, uint32_t icw, uint32_t ocw, int alpha) {
         if (!dst || dst == 6 || dst == 7 || dst > 13) continue; /* discard */
         char expr[64];
         snprintf(expr, sizeof expr, ops[op], k == 0 ? "ab" : k == 1 ? "cd" : "sum");
-        out(s, "    n_%s%s = clamp(%s, -1, 1);\n", g_reg[dst], sw, expr);
+        out(s, "    n_%s%s = clamp(%s, -1, %d);\n", g_reg[dst], sw, expr, g_past_white && !alpha ? 16 : 1);
         if (!alpha && k < 2 && (ocw >> (k == 0 ? 19 : 18)) & 1) /* blue to alpha */
             out(s, "    n_%s.a = n_%s.b;\n", g_reg[dst], g_reg[dst]);
     }
@@ -410,11 +467,25 @@ static void stage(Str *s, uint32_t icw, uint32_t ocw, int alpha) {
 /* NV097_SET_CONTROL0 bit 16 (Z_PERSPECTIVE_ENABLE): depth is w */
 static uint32_t w_buffered(const uint32_t *k) { return (k[KM(0x0290)] >> 16) & 1; }
 
+/* the Kelvin methods psh_generate reads: one each, eight from each, and per texture unit its format and control */
+static const uint32_t g_psh_one[] = {0x1E70, 0x1E60, 0x0288, 0x028C, 0x0300, 0x033C, 0x1E6C, 0x1E78},
+                      g_psh_eight[] = {0x0AC0, 0x1E40, 0x0260, 0x0AA0};
+
+/* those methods, and w_buffered's 0x0290, for a record of a pixel shader's inputs (render.c shader warm-up) */
+int psh_methods(uint32_t *m) {
+    int n = 0;
+    for (int i = 0; i < 8; i++) m[n++] = g_psh_one[i];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 8; j++) m[n++] = g_psh_eight[i] + 4 * j;
+    for (int t = 0; t < 4; t++) m[n++] = 0x1B04 + 0x40 * t, m[n++] = 0x1B0C + 0x40 * t;
+    m[n++] = 0x0290;
+    return n;
+}
+
 uint64_t psh_key(const uint32_t *k) {
-    static const uint32_t one[] = {0x1E70, 0x1E60, 0x0288, 0x028C, 0x0300, 0x033C, 0x1E6C},
-                          eight[] = {0x0AC0, 0x1E40, 0x0260, 0x0AA0};
-    uint32_t v[7 + 4 * 8 + 4], n = 0;
-    for (int i = 0; i < 7; i++) v[n++] = k[KM(one[i])];
+    const uint32_t *one = g_psh_one, *eight = g_psh_eight;
+    uint32_t v[8 + 4 * 8 + 4], n = 0;
+    for (int i = 0; i < 8; i++) v[n++] = k[KM(one[i])];
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 8; j++) v[n++] = k[KM(eight[i]) + j];
     for (int t = 0; t < 4; t++) /* texture kind and colour format, and whether the unit is enabled */
@@ -432,8 +503,10 @@ static int unit_kind(const uint32_t *k, int t) {
 static const char *g_cmp[8] = {"false", "<", "==", "<=", ">", "!=", ">=", "true"};
 
 /* k: raw Kelvin state indexed by method/4 */
-void psh_generate(const uint32_t *k, char *dst, size_t cap, int mv) {
+void psh_generate(const uint32_t *k, char *dst, size_t cap, int mode) {
     Str s = {dst, 0, cap};
+    int mv = mode & PS_MOTION, cut = mode & PS_READ;
+    g_past_white = mode & PS_FRAME;
     int wbuf = w_buffered(k);
     /* conservative depth wants the position as noperspective centroid (the same values without multisampling) */
     out(&s, "%s%s%s", mv ? "#define MV 1\n" : "", wbuf ? "#define POS_MODE noperspective centroid\n" : "", g_common);
@@ -471,8 +544,14 @@ void psh_generate(const uint32_t *k, char *dst, size_t cap, int mv) {
                         "    float4 d = float4(tex%d.Load(int3(a.x, b.y, 0)).r, tex%d.Load(int3(b.x, b.y, 0)).r,\n"
                         "                      tex%d.Load(int3(b.x, a.y, 0)).r, tex%d.Load(int3(a.x, a.y, 0)).r) * %s;\n"
                         "    float4 c = d %s ref;\n" /* x (0,1) y (1,1) z (1,0) w (0,0) */
-                        "    t%d = dot(c, float4((1 - f.x) * f.y, f.x * f.y, f.x * (1 - f.y), (1 - f.x) * (1 - f.y))); }\n",
-                    t, t, t, t, t, t, max, t, t, t, t, t, t, max, g_cmp[func], t);
+                        "    t%d = dot(c, float4((1 - f.x) * f.y, f.x * f.y, f.x * (1 - f.y), (1 - f.x) * (1 - f.y)));\n"
+                        /* SHADOW QUALITY HIGH: the same spread, from every one of the finer map's texels within it */
+                        "    if (texscale[%d].w > 0) { float2 q = uv * size, lo = floor(q - s); float lit = 0;\n"
+                        "      [loop] for (float y = 0.5; y < 2 * s + 1; y++) [loop] for (float x = 0.5; x < 2 * s + 1; x++) {\n"
+                        "        float2 at = lo + float2(x, y), e = saturate(1 - abs(at - q) / s);\n"
+                        "        if (tex%d.Load(int3(clamp(at, 0, size - 1), 0)).r * %s %s ref) lit += e.x * e.y; }\n"
+                        "      t%d = lit / (s * s); } }\n",
+                    t, t, t, t, t, t, max, t, t, t, t, t, t, max, g_cmp[func], t, t, t, max, g_cmp[func], t);
         } else if ((mode == 1 || mode == 2) && kind == TK_3D) /* PROJECT3D on a volume */
             out(&s, "  float4 t%d = tex%d.Sample(smp%d, float3(i.t%d.xy * texscale[%d].xy, i.t%d.z) / (i.t%d.w == 0 ? 1 : i.t%d.w));\n",
                 t, t, t, t, t, t, t, t);
@@ -483,11 +562,14 @@ void psh_generate(const uint32_t *k, char *dst, size_t cap, int mv) {
                 t, t, t, t, t, t, t);
         else if (mode == 4) /* PASS_THROUGH: the texture coordinate itself, clamped, as the colour */
             out(&s, "  float4 t%d = saturate(i.t%d);\n", t, t);
-        else if ((mode == 15 || mode == 16) && t > 0) /* DEPENDENT_AR / _GB: the stage before's colour picks the texel
-                                                     * (Forza's paint jobs look their colours up this way, #28) */
-            out(&s, "  float4 t%d = tex%d.Sample(smp%d, t%d.%s);\n", t, t, t, t - 1, mode == 15 ? "ar" : "gb");
-        else
+        else if ((mode == 15 || mode == 16) && t > 0) {
+            /* DEPENDENT_AR / _GB: an earlier stage's colour picks the texel (Forza's paint jobs look their colours up
+             * this way, #28; the depth of field its focus, #43): SET_SHADER_OTHER_STAGE_INPUT says which stage */
+            int from = t == 1 ? 0 : (k[KM(0x1E78)] >> (t == 2 ? 16 : 20)) & 15;
+            out(&s, "  float4 t%d = tex%d.Sample(smp%d, t%d.%s);\n", t, t, t, from < t ? from : t - 1, mode == 15 ? "ar" : "gb");
+        } else
             out(&s, "  float4 t%d = 0; /* stage mode %u */\n", t, mode);
+        if (cut) out(&s, "  t%d = min(t%d, 1);\n", t, t);
     }
     out(&s, "  float4 v0 = i.d0, v1 = i.d1, fog = float4(fogcolor.rgb, i.fog.x);\n"
             "  float4 r0 = float4(0, 0, 0, t0.a), r1 = 0;\n");
@@ -507,8 +589,8 @@ void psh_generate(const uint32_t *k, char *dst, size_t cap, int mv) {
      * its constants are NV097_SET_SPECULAR_FOG_FACTOR 0/1 */
     uint32_t cw0 = k[KM(0x0288)], cw1 = k[KM(0x028C)];
     out(&s, "  c0 = final0; c1 = final1;\n");
-    out(&s, "  float4 sum = float4(saturate(%s + %s), 0);\n", cw1 & 0x40 ? "(1 - v1.rgb)" : "v1.rgb",
-        cw1 & 0x20 ? "(1 - r0.rgb)" : "r0.rgb");
+    out(&s, "  float4 sum = float4(%s(%s + %s%s), 0);\n", g_past_white ? "max" : "saturate", cw1 & 0x40 ? "(1 - v1.rgb)" : "v1.rgb",
+        cw1 & 0x20 ? "(1 - r0.rgb)" : "r0.rgb", g_past_white ? ", 0" : "");
     out(&s, "  float4 prod = 0; { float3 E = ");
     cinput(&s, cw1 >> 24, 0, 1);
     out(&s, ", F = ");
@@ -520,7 +602,8 @@ void psh_generate(const uint32_t *k, char *dst, size_t cap, int mv) {
     out(&s, ", D = "); cinput(&s, cw0 & 0xFF, 0, 1);
     out(&s, ";\n  float G = ");
     cinput(&s, (cw1 >> 8) & 0xFF, 1, 1);
-    out(&s, ";\n  float4 result = float4(saturate(A * B + (1 - A) * C + D), G);\n");
+    out(&s, ";\n  float4 result = float4(%s(A * B + (1 - A) * C + D%s), G);\n", mode & (PS_SCENE | PS_FRAME) ? "max" : "saturate",
+        mode & (PS_SCENE | PS_FRAME) ? ", 0" : "");
 
     /* alpha test: NV097_SET_ALPHA_TEST_ENABLE / ALPHA_FUNC (GL enums) / ALPHA_REF */
     if (k[KM(0x0300)]) {

@@ -13,15 +13,18 @@
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <stdio.h>
+#include <share.h>
 #include <stdlib.h>
 #include <tlhelp32.h>
 #include <intrin.h>
 
 #include "pgraph.h"
 #include "icons.h"
+#include "photo.h"
 #include "texpack.h"
 #include "video.h"
 #include "version.h"
+#include "wheel.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -45,14 +48,25 @@ static HWND g_hwnd;
 static ID3D11Device *g_dev;
 static ID3D11DeviceContext1 *g_ctx;
 static IDXGISwapChain1 *g_swap;
+static IDXGIAdapter3 *g_card; /* the one g_dev is on */
 static int g_wide;                       /* the picture is 16:9 (widescreen or an HD mode), else 4:3 */
 static float g_widen = 1;                /* ULTRAWIDE: the picture is this much wider than 16:9 (1: off) */
 static int g_texwait_ms = 100;           /* resolve(): a frame's wait for replacements (TEXWAIT=<ms>, testing) */
-static int g_win_w = 1280, g_win_h = 960; /* first client size: as saved, else 960 lines at the picture's aspect */
+static int g_win_w = 1280, g_win_h = 960; /* first client size, on a screen at 100%: as saved, else 960 lines at the picture's aspect */
 
 static void fail(const char *what, HRESULT hr) {
-    fprintf(stderr, "[render] %s failed (%08lX)\n", what, (unsigned long)hr);
+    HRESULT gone = g_dev ? ID3D11Device_GetDeviceRemovedReason(g_dev) : S_OK; /* then nothing works any more, whatever failed */
+    if (gone != S_OK)
+        fprintf(stderr, "the graphics driver stopped or restarted while the game was running: start the game again (%08lX)\n",
+                (unsigned long)gone);
+    else fprintf(stderr, "render: %s failed (%08lX)\n", what, (unsigned long)hr);
     fatal_exit(7);
+}
+
+void render_memory(uint64_t *used, uint64_t *budget) { /* this program's, and what Windows lets it have */
+    DXGI_QUERY_VIDEO_MEMORY_INFO m = {0};
+    if (g_card) IDXGIAdapter3_QueryVideoMemoryInfo(g_card, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m);
+    *used = m.CurrentUsage, *budget = m.Budget;
 }
 
 static uint64_t fnv(const void *p, size_t n, uint64_t h) {
@@ -80,19 +94,67 @@ static void set_fullscreen(HWND h, int on) {
         SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     } else if (!on && g_full) {
-        g_full = 0;
         SetWindowLongA(h, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
         SetWindowPlacement(h, &was);
         SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g_full = 0; /* last: the placement is right as it is, whatever WM_DPICHANGED says on the way back to its screen */
     }
 }
 
 void render_fullscreen(int on) { PostMessageA(g_hwnd, WM_APP, on, 0); }
 float render_widen(void) { return g_widen; }
 
+/* what the mouse is for: 0 its cursor, 1 nothing (a race, a replay or Photo Mode), 2 looking around (MOUSE LOOK in a
+ * race). The box that says why the game stopped needs the cursor */
+static int mouse_use(void) { return g_teller ? 0 : forza_racing() ? 1 + look_on() : forza_replay() != 0; }
+
+/* MOUSE LOOK holds the mouse: its moves come as they are (WM_INPUT), and it stays in the picture, or a click would land
+ * beside the window and leave the race. front: the window is the one in use */
+static int g_held, g_dragged; /* the window is being moved or sized: Windows does it by the mouse's place */
+static void hold_mouse(HWND h, int front) {
+    int hold = front && !g_dragged && mouse_use() == 2;
+    if (hold) {
+        RECT r;
+        GetClientRect(h, &r), MapWindowPoints(h, NULL, (POINT *)&r, 2), ClipCursor(&r);
+    } else if (g_held) ClipCursor(NULL);
+    if (hold == g_held) return;
+    RAWINPUTDEVICE mouse = {1, 2, hold ? 0 : RIDEV_REMOVE, hold ? h : NULL};
+    if (!RegisterRawInputDevices(&mouse, 1, sizeof mouse)) fprintf(stderr, "[input] no raw mouse (error %lu)\n", GetLastError());
+    g_held = hold;
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_CLOSE) ExitProcess(0);
+    if (msg == WM_CLOSE) wheel_off(), photo_finish(), ExitProcess(0);
     if (msg == WM_APP) set_fullscreen(h, (int)wp);
+    if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && GetForegroundWindow() == h) {
+        /* over the picture: hold it; or let it go, should WM_APP + 1 have missed a race that was on for one frame */
+        if (g_held != (mouse_use() == 2)) hold_mouse(h, 1);
+        if (mouse_use()) return SetCursor(NULL), TRUE;
+    }
+    if (msg == WM_INPUT) {
+        static LONG at; /* any program can let the mouse go (the clip is the whole desktop's), so it is held again at each
+                         * tick of the clock in which it moves: a fast mouse reports 8000 times a second */
+        if (at != GetMessageTime()) at = GetMessageTime(), hold_mouse(h, GetForegroundWindow() == h);
+        RAWINPUT in;
+        UINT n = sizeof in;
+        if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &in, &n, sizeof in.header) != (UINT)-1 && in.header.dwType == RIM_TYPEMOUSE) {
+            /* shortcut: nothing from a mouse that sends places instead of moves (Remote Desktop, a pen), until one asks */
+            if (!(in.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) look_moved(in.data.mouse.lLastX, in.data.mouse.lLastY);
+            if (in.data.mouse.usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_DOWN) look_front();
+        }
+    }
+    /* clicked on: the frame may be what the player wants (WM_SETCURSOR holds the mouse once it is over the picture) */
+    if (msg == WM_ACTIVATE && LOWORD(wp) != WA_CLICKACTIVE) hold_mouse(h, LOWORD(wp) == WA_ACTIVE);
+    if (msg == WM_ENTERSIZEMOVE) g_dragged = 1, hold_mouse(h, 0);
+    if (msg == WM_EXITSIZEMOVE) g_dragged = 0;
+    if (msg == WM_APP + 1) hold_mouse(h, GetForegroundWindow() == h);
+    if ((msg == WM_SIZE || msg == WM_MOVE) && g_held) hold_mouse(h, 1);
+    if ((msg == WM_APP + 1 && GetForegroundWindow() == h) || (msg == WM_ACTIVATE && LOWORD(wp))) {
+        POINT p; /* a race on or off the screen, or back from Alt+Tab. Windows sends WM_SETCURSOR only when the mouse moves,
+                  * or is put where it is */
+        if (GetCursorPos(&p)) SetCursorPos(p.x, p.y);
+    }
+    if (msg == WM_KEYDOWN && !(lp & 1 << 30)) forza_skip_splash(); /* pressed here, not held since the launcher */
     if (msg == WM_SYSKEYDOWN && wp == VK_RETURN) { /* Alt+Enter, remembered like the menu's FULLSCREEN */
         int on = !g_full;
         set_fullscreen(h, on);
@@ -104,8 +166,24 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         RECT r; /* the size and place the player left the window at, for the next start */
         POINT p = {0, 0};
         GetClientRect(h, &r), ClientToScreen(h, &p);
-        cfg_save("window_w", r.right), cfg_save("window_h", r.bottom);
-        cfg_save("window_x", p.x), cfg_save("window_y", p.y);
+        int dpi = GetDpiForWindow(h);
+        cfg_save("window_w", MulDiv(r.right, 96, dpi)), cfg_save("window_h", MulDiv(r.bottom, 96, dpi));
+        cfg_save("window_x", p.x), cfg_save("window_y", p.y), cfg_save("window_dpi", dpi);
+    }
+    if (msg == WM_GETDPISCALEDSIZE && !g_full && !IsZoomed(h) && !IsIconic(h)) {
+        RECT r; /* on its way to a screen of another scaling: the picture's size scaled (Windows scales the frame with it,
+                 * and 1706x960 came back as 1705x958, too few lines for FSR 1) */
+        int dpi = GetDpiForWindow(h);
+        GetClientRect(h, &r);
+        SetRect(&r, 0, 0, MulDiv(r.right, (int)wp, dpi), MulDiv(r.bottom, (int)wp, dpi));
+        AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, (UINT)wp);
+        *(SIZE *)lp = (SIZE){r.right - r.left, r.bottom - r.top};
+        return TRUE;
+    }
+    if (msg == WM_DPICHANGED && !g_full) { /* on that screen now: that size, where Windows puts it */
+        const RECT *r = (const RECT *)lp;
+        SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
     }
     return DefWindowProcA(h, msg, wp, lp);
 }
@@ -137,6 +215,51 @@ int display_vblank(double *last, double *period) {
     return *period > 0;
 }
 
+/* ---------------- HDR: the screen ---------------- */
+
+/* what the screen the window is on shows (with HDR wanted, vblank_watch asks once a second): HDR on in Windows, its
+ * brightest light and the brightness Windows gives everything else's white, in nits (0: not known) */
+typedef struct {
+    int hdr;
+    float peak, white;
+} Screen;
+static Screen g_screen; /* under g_vb_lock */
+static int g_hdr_want, g_hdr_white, g_hdr_peak; /* HDR, HDR BRIGHTNESS, HDR PEAK (nits; 0 auto) */
+void render_hdr(int on) { g_hdr_want = on; }
+void render_hdrwhite(int nits) { g_hdr_white = nits; }
+void render_hdrpeak(int nits) { g_hdr_peak = nits; }
+
+static float windows_white(const WCHAR *device) { /* the SDR brightness slider of that screen's HDR settings */
+    DISPLAYCONFIG_PATH_INFO p[32];
+    DISPLAYCONFIG_MODE_INFO m[64];
+    UINT32 np = 32, nm = 64;
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, p, &nm, m, NULL)) return 0;
+    for (UINT32 i = 0; i < np; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME n = {{DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof n, p[i].sourceInfo.adapterId,
+                                               p[i].sourceInfo.id}};
+        DISPLAYCONFIG_SDR_WHITE_LEVEL w = {{DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof w, p[i].targetInfo.adapterId,
+                                            p[i].targetInfo.id}};
+        if (!DisplayConfigGetDeviceInfo(&n.header) && !wcscmp(n.viewGdiDeviceName, device) &&
+            !DisplayConfigGetDeviceInfo(&w.header))
+            return w.SDRWhiteLevel * 80 / 1000.0f;
+    }
+    return 0;
+}
+
+static void screen_ask(IDXGIOutput *o) { /* NULL (a remote desktop): no HDR */
+    Screen s = {0};
+    IDXGIOutput6 *o6;
+    DXGI_OUTPUT_DESC1 d;
+    if (o && SUCCEEDED(IDXGIOutput_QueryInterface(o, &IID_IDXGIOutput6, (void **)&o6))) {
+        if (SUCCEEDED(IDXGIOutput6_GetDesc1(o6, &d)) && d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            s = (Screen){1, d.MaxLuminance, windows_white(d.DeviceName)};
+        IDXGIOutput6_Release(o6);
+    }
+    AcquireSRWLockExclusive(&g_vb_lock);
+    g_screen = s;
+    ReleaseSRWLockExclusive(&g_vb_lock);
+}
+
 static IDXGIOutput *output_of(IDXGIFactory1 *f, HMONITOR m) { /* any adapter's: a laptop's screen may be the iGPU's */
     IDXGIAdapter1 *a;
     for (UINT i = 0; IDXGIFactory1_EnumAdapters1(f, i, &a) == S_OK; i++) {
@@ -162,17 +285,21 @@ static DWORD WINAPI vblank_watch(void *p) {
     IDXGIOutput *out = NULL;
     double last = 0, period = 0;
     int settled = 0;
+    ULONGLONG asked = 0;
     for (;;) {
         HMONITOR m = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
-        if (m != mon || !out) { /* the first time, the window moved to another screen, or the screen went */
+        int moved = m != mon || !out; /* the first time, the window moved to another screen, or the screen went */
+        if (moved || !IDXGIFactory1_IsCurrent(f)) { /* or HDR was switched on or off */
             if (out) IDXGIOutput_Release(out);
             if (!IDXGIFactory1_IsCurrent(f)) { /* screens were plugged or unplugged */
                 IDXGIFactory1_Release(f);
                 if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f))) return vb_publish(0, 0), 0;
             }
-            out = output_of(f, mon = m), last = period = 0, settled = 0;
-            vb_publish(0, 0);
+            out = output_of(f, mon = m), asked = 0;
+            if (moved) last = period = 0, settled = 0, vb_publish(0, 0);
         }
+        if (g_hdr_want && GetTickCount64() - asked >= 1000) /* last: the time this takes is no part of a refresh */
+            asked = GetTickCount64(), screen_ask(out), last = 0;
         if (!out || FAILED(IDXGIOutput_WaitForVBlank(out))) {
             if (out) IDXGIOutput_Release(out), out = NULL;
             Sleep(500);
@@ -202,20 +329,37 @@ static DWORD WINAPI window_thread(void *ready) {
     wc.hInstance = GetModuleHandleA(NULL);
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hIcon = LoadIcon(wc.hInstance, MAKEINTRESOURCE(1)); /* the emblem (launcher/redline.rc) */
+    wc.hbrBackground = GetStockObject(BLACK_BRUSH); /* until the first picture; it was white */
     wc.lpszClassName = "RedlineRecompiled";
     RegisterClassA(&wc);
     int test = getenv("TESTKEYS") != NULL; /* driven by a test script: shown without taking the focus */
     /* where the picture was left, if that is still on a screen; else Windows' place */
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT, was = cfg_saved("window_dpi", 96); /* that screen's scaling then */
     RECT r = {cfg_saved("window_x", 0), cfg_saved("window_y", 0)};
-    r.right = r.left + g_win_w, r.bottom = r.top + g_win_h;
-    int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+    r.right = r.left + MulDiv(g_win_w, was, 96), r.bottom = r.top + MulDiv(g_win_h, was, 96);
     if (cfg_saved("window_x", -99999) != -99999 && MonitorFromRect(&r, MONITOR_DEFAULTTONULL)) x = r.left, y = r.top;
-    OffsetRect(&r, -r.left, -r.top);
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    if (x != CW_USEDEFAULT) x += r.left, y += r.top; /* the frame around that place */
-    g_hwnd = CreateWindowA("RedlineRecompiled", RECOMP_NAME " " RECOMP_VERSION, WS_OVERLAPPEDWINDOW | (test ? 0 : WS_VISIBLE),
-                           x, y, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
-    if (g_hwnd && test) ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    g_hwnd = CreateWindowA("RedlineRecompiled", RECOMP_NAME " " RECOMP_VERSION, WS_OVERLAPPEDWINDOW, x, y,
+                           r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    if (g_hwnd) { /* there, so Windows says how that screen is scaled: the size is kept as at 100% */
+        int dpi = GetDpiForWindow(g_hwnd), w = MulDiv(g_win_w, dpi, 96), h = MulDiv(g_win_h, dpi, 96);
+        RECT f = {0};
+        AdjustWindowRectExForDpi(&f, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi); /* the frame around the picture */
+        if (x == CW_USEDEFAULT || dpi != was ||
+            !MonitorFromRect(&(RECT){x + w / 8, y + f.top, x + w - w / 8, y}, MONITOR_DEFAULTTONULL)) {
+            /* no place, one from a screen of another scaling, or its title bar out of reach: all of the window on the screen
+             * it is on (at 125% the first one is taller than a 1080p screen) */
+            MONITORINFO mi = {sizeof mi};
+            GetMonitorInfoA(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+            RECT s = {mi.rcWork.left - f.left, mi.rcWork.top - f.top, mi.rcWork.right - f.right, mi.rcWork.bottom - f.bottom};
+            float fit = min(1.0f, min((s.right - s.left) / (float)w, (s.bottom - s.top) / (float)h));
+            w = (int)(w * fit), h = (int)(h * fit);
+            GetWindowRect(g_hwnd, &r);
+            x = max(s.left, min(r.left, s.right - w)), y = max(s.top, min(r.top, s.bottom - h));
+        }
+        SetWindowPos(g_hwnd, NULL, x + f.left, y + f.top, w + f.right - f.left, h + f.bottom - f.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(g_hwnd, test ? SW_SHOWNOACTIVATE : SW_SHOW);
+    }
     if (g_hwnd && !test && cfg_get("FULLSCREEN", "fullscreen", 0)) set_fullscreen(g_hwnd, 1);
     SetEvent((HANDLE)ready);
     MSG m;
@@ -238,19 +382,48 @@ typedef struct {
 static Ring g_vring, g_iring, g_kring;
 static int g_vring_ok; /* the driver takes NO_OVERWRITE on a buffer shaders read (D3D 11.1); else each draw discards */
 static int g_kring_ok; /* the driver takes constant buffer offsets and NO_OVERWRITE on them (D3D 11.1); else g_cb */
+static int g_clearview_ok;
+static void clearview_check(void);
+static void hdr_selftest(void);
+static void warm_start(void);
 static ID3D11ShaderResourceView *g_dummy_srv, *g_dummy_cube, *g_dummy_3d;
 
-static ID3DBlob *compile(const char *src, const char *profile) {
+/* the compiled shader, or NULL with its errors and source logged */
+static ID3DBlob *compile_try(const char *src, const char *profile) {
     ID3DBlob *code = NULL, *errors = NULL;
-    HRESULT hr = D3DCompile(src, strlen(src), NULL, NULL, NULL, "main", profile, D3DCOMPILE_OPTIMIZATION_LEVEL1, 0,
-                            &code, &errors);
-    if (FAILED(hr)) {
+    /* Proton's (vkd3d's) compiler has no SV_DepthLessEqual, conservative depth (shaders.c): there the same depth goes
+     * out as plain SV_Depth, the same picture without early depth testing. Found once, then asked for at once. */
+    static volatile LONG plain_depth;
+    char *copy = NULL;
+    for (int tries = 0; tries < 2; tries++) {
+        const char *at = strstr(src, "SV_DepthLessEqual");
+        if ((plain_depth || tries) && at && !copy && (copy = _strdup(src))) {
+            for (char *p = copy; (p = strstr(p, "SV_DepthLessEqual")) != NULL; p += 17) memcpy(p, "SV_Depth         ", 17);
+            src = copy;
+        }
+        if (errors) ID3D10Blob_Release(errors), errors = NULL;
+        HRESULT hr = D3DCompile(src, strlen(src), NULL, NULL, NULL, "main", profile, D3DCOMPILE_OPTIMIZATION_LEVEL1, 0,
+                                &code, &errors);
+        /* this call's own plain try decides, not the flag: workers compile at once, and one that failed before another
+         * set the flag must still try the plain form (the Deck stopped mid-race on "a ps_5_0 shader did not compile") */
+        if (SUCCEEDED(hr) || copy || !at) break;
+        if (!InterlockedExchange(&plain_depth, 1))
+            fprintf(stderr, "[render] the shader compiler has no SV_DepthLessEqual (Proton?): plain SV_Depth instead\n");
+    }
+    if (!code)
         fprintf(stderr, "[render] %s compile failed:\n%s\n--- source ---\n%s\n", profile,
                 errors ? (const char *)ID3D10Blob_GetBufferPointer(errors) : "?", src);
-        fprintf(stderr, "[render] a %s shader did not compile (its errors and source are above)\n", profile);
+    if (errors) ID3D10Blob_Release(errors);
+    free(copy);
+    return code;
+}
+
+static ID3DBlob *compile(const char *src, const char *profile) {
+    ID3DBlob *code = compile_try(src, profile);
+    if (!code) {
+        fprintf(stderr, "render: a %s shader did not compile (its errors and source are above)\n", profile);
         fatal_exit(7);
     }
-    if (errors) ID3D10Blob_Release(errors);
     return code;
 }
 
@@ -268,6 +441,9 @@ void render_init(void) {
     render_anisotropy(cfg_get("ANISOTROPY", "anisotropy", DEF_ANISOTROPY));
     if (getenv("TEXWAIT")) g_texwait_ms = atoi(getenv("TEXWAIT"));
     render_fsr(cfg_get("FSR", "fsr", DEF_FSR));
+    render_shadows(cfg_get("SHADOWS", "shadows", 0));
+    render_hdr(cfg_get("HDR", "hdr", 0));
+    render_hdrwhite(cfg_get("HDRWHITE", "hdrwhite", 0)), render_hdrpeak(cfg_get("HDRPEAK", "hdrpeak", 0));
     if (getenv("MVTEST")) render_motion(1); /* testing: motion vectors with no upscaler to use them */
     if (getenv("WBUFFER")) g_wbuf = atoi(getenv("WBUFFER")) != 0;
     g_wide = cfg_widescreen() || cfg_video_lines() >= 720; /* the HD modes are 16:9 */
@@ -285,9 +461,17 @@ void render_init(void) {
     CreateThread(NULL, 0, window_thread, ready, 0, NULL);
     WaitForSingleObject(ready, INFINITE);
     if (!g_hwnd) fail("CreateWindow", GetLastError());
+    RECT c; /* its real size: on a scaled screen or fullscreen, not the one asked for */
+    if (GetClientRect(g_hwnd, &c) && c.right > 0 && c.bottom > 0) g_win_w = c.right, g_win_h = c.bottom;
 
     ID3D11DeviceContext *ctx;
-    D3D_FEATURE_LEVEL want = D3D_FEATURE_LEVEL_11_1;
+    /* 11_1 where the card has it, else 11_0 (GeForce 600/700 and many laptop chips report 11_0: asking for 11_1
+     * alone failed with DXGI_ERROR_UNSUPPORTED, #31). Nothing here needs 11_1: constant-buffer offsets, its one
+     * extra in use, have their fallback (g_kring_ok). RENDER_FL=110 asks for 11_0 only (testing). */
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0}, *want = levels;
+    UINT nwant = 2;
+    if (getenv("RENDER_FL") && atoi(getenv("RENDER_FL")) == 110) want = levels + 1, nwant = 1;
+    D3D_FEATURE_LEVEL got = 0;
     /* the fast GPU, not whichever is adapter 0: on a PC with integrated graphics too (a laptop, or a Ryzen's iGPU
      * driving a second screen) the default can be the slow one */
     IDXGIFactory6 *f6 = NULL;
@@ -299,10 +483,23 @@ void render_init(void) {
             &IID_IDXGIAdapter1, (void **)&fast);
         IDXGIFactory6_Release(f6);
     }
+    DXGI_ADAPTER_DESC1 fd; /* named first, so a log that stops here says which card could not */
+    if (fast && SUCCEEDED(IDXGIAdapter1_GetDesc1(fast, &fd)))
+        fprintf(stderr, "[render] asking %ls (%u MB) for a Direct3D 11 device\n", fd.Description,
+                (unsigned)(fd.DedicatedVideoMemory >> 20));
     HRESULT hr = D3D11CreateDevice((IDXGIAdapter *)fast, fast ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, NULL,
-                                   0, &want, 1, D3D11_SDK_VERSION, &g_dev, NULL, &ctx);
+                                   0, want, nwant, D3D11_SDK_VERSION, &g_dev, &got, &ctx);
+    if (FAILED(hr) && fast) { /* that card cannot: whatever Windows' default one is */
+        fprintf(stderr, "[render] the fast GPU gave no Direct3D 11 device (%08lX); trying the default one\n", (unsigned long)hr);
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, want, nwant, D3D11_SDK_VERSION, &g_dev, &got, &ctx);
+    }
     if (fast) IDXGIAdapter1_Release(fast);
-    if (FAILED(hr)) fail("D3D11CreateDevice", hr);
+    if (FAILED(hr)) {
+        fprintf(stderr, "[render] no graphics card here gives a Direct3D 11 device at feature level 11_0 or 11_1, which "
+                        "the game needs: update the graphics driver; a card older than about 2012 cannot run it\n");
+        fail("D3D11CreateDevice", hr);
+    }
+    fprintf(stderr, "[render] Direct3D 11 feature level %u_%u\n", (unsigned)got >> 12, ((unsigned)got >> 8) & 0xF);
     hr = ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext1, (void **)&g_ctx);
     if (FAILED(hr)) fail("ID3D11DeviceContext1", hr);
     ID3D11DeviceContext_Release(ctx);
@@ -317,6 +514,7 @@ void render_init(void) {
     DXGI_ADAPTER_DESC ad;
     if (SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &ad))) fprintf(stderr, "[render] GPU: %ls\n", ad.Description);
     IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+    IDXGIAdapter_QueryInterface(adapter, &IID_IDXGIAdapter3, (void **)&g_card);
     DXGI_SWAP_CHAIN_DESC1 sd = {0};
     sd.Width = g_win_w;
     sd.Height = g_win_h;
@@ -328,7 +526,10 @@ void render_init(void) {
     hr = IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)g_dev, g_hwnd, &sd, NULL, NULL, &g_swap);
     if (FAILED(hr)) fail("CreateSwapChainForHwnd", hr);
     IDXGIFactory2_MakeWindowAssociation(factory, g_hwnd, DXGI_MWA_NO_ALT_ENTER); /* wndproc's own Alt+Enter */
-    CloseHandle(CreateThread(NULL, 0, vblank_watch, NULL, 0, NULL));
+    /* Under Wine WaitForVBlank is no screen's vblank (it sleeps to the next one by the refresh rate, spinning the last
+     * stretch: half a core on a Steam Deck), so there the emulated vblank keeps its own clock */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    if (!(nt && GetProcAddress(nt, "wine_get_version"))) CloseHandle(CreateThread(NULL, 0, vblank_watch, NULL, 0, NULL));
     IDXGIFactory2_Release(factory);
     IDXGIAdapter_Release(adapter);
     IDXGIDevice_Release(dxgi_dev);
@@ -345,6 +546,17 @@ void render_init(void) {
     g_kring_ok = SUCCEEDED(ID3D11Device_CheckFeatureSupport(g_dev, D3D11_FEATURE_D3D11_OPTIONS, &opt, sizeof opt)) &&
                  opt.ConstantBufferOffsetting && opt.MapNoOverwriteOnDynamicConstantBuffer;
     g_vring_ok = opt.MapNoOverwriteOnDynamicBufferSRV;
+    clearview_check();
+    if (getenv("RENDER_NO111")) { /* testing the fallbacks of a card without the D3D 11.1 extras: 1 constant buffer
+                                   * offsets, 2 the vertex ring, 4 ClearView; anything else all three */
+        int off = atoi(getenv("RENDER_NO111")) & 7;
+        if (!off) off = 7;
+        if (off & 1) g_kring_ok = 0;
+        if (off & 2) g_vring_ok = 0;
+        if (off & 4) g_clearview_ok = 0;
+    }
+    fprintf(stderr, "[render] constant buffer offsets %s, vertex ring %s, ClearView %s\n", g_kring_ok ? "on" : "off",
+            g_vring_ok ? "on" : "off", g_clearview_ok ? "on" : "drawn");
 
     /* 1x1 black textures for unbound units and ones that cannot be decoded, one per kind the shaders declare */
     uint32_t black[6] = {0};
@@ -370,22 +582,35 @@ void render_init(void) {
     texpack_init(g_dev, cfg_get("TEXPACK", "texpack", 1), cfg_get("TEXDUMP", "texdump", 0));
     video_init(g_dev, (ID3D11DeviceContext *)g_ctx, cfg_get("VIDEOS", "videos", 1));
     fprintf(stderr, "[render] D3D11 window %dx%d (scale %d)\n", g_win_w, g_win_h, RENDER_SCALE);
+    warm_start(); /* before the first draw: it keeps new shaders' inputs */
+    if (getenv("HDRTEST")) hdr_selftest();
 }
 
 /* ---------------- surfaces ---------------- */
+
+/* HDR (HDR on in Recomp Settings, on a screen that shows it). The game's own light goes past white, up to about 3: the
+ * sun on a car's paint, brake lights, the edges of clouds. The Xbox cut it off at 1 in each pixel's last sum and in the
+ * 8-bit surfaces. With HDR the screen's surfaces are floating point, and the draws of the scene and the one that brings
+ * it into the frame keep it (hdr_mode); everything else, the HUD and menus among it, draws as ever and stays at white
+ * or below. present() then turns the frame into light: up to white as an SDR screen shows it, and past it rising to the
+ * screen's peak (g_hdr_ps). Pictures, video and what the game reads back keep 8 bits, cut off at white. */
+static int g_hdr; /* now: the screen's surfaces and the window's are floating point */
+#define SCREEN_FORMAT(hdr) ((hdr) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM)
 
 typedef struct {
     uint32_t addr, w, h; /* guest address and size in guest pixels (AA included) */
     uint32_t sw, sh;     /* the size of the surface last drawn into it, its top-left corner (0: not drawn) */
     UINT hw, hh;         /* host size: RENDER_SCALE times (an AA'd screen half as wide), a screen's g_widen times as wide */
-    int depth, wide;
+    int depth, wide, screen; /* screen: a back buffer's size (480 lines or the HD mode's); wide: and ULTRAWIDE's */
+    int hdr;                 /* floating point, with light past white */
     ID3D11Texture2D *tex;
     ID3D11RenderTargetView *rtv;
     ID3D11DepthStencilView *dsv;
     ID3D11ShaderResourceView *srv;
     uint32_t used; /* g_frame it was last drawn to or read */
     /* read back and not drawn since: the guest memory is its picture (mem_size bytes, hash mem_hash, compared once a
-     * frame, at mem_checked); rewritten: the game has written something else there since, which textures then read */
+     * frame, at mem_checked); rewritten: the game has written something else there since, which textures then read. A
+     * depth buffer starts so, until a draw writes depth: at start the game keeps its first pictures in that memory */
     int mem_valid, rewritten;
     uint32_t mem_size, mem_checked;
     uint64_t mem_hash;
@@ -397,6 +622,7 @@ static Target g_targets[MAX_TARGETS];
 static uint32_t g_frame; /* frames presented (defined with the textures) */
 static uint32_t g_wide3d_frame; /* the last present whose frame drew 3D on a wide target (ui_squeeze) */
 
+#define WAITING 2 /* a Target's `depth`: a colour surface of another size than the one now in use at its address */
 static Target *find_target(uint32_t addr, int depth) {
     for (int i = 0; i < MAX_TARGETS; i++)
         if (g_targets[i].tex && g_targets[i].addr == addr && g_targets[i].depth == depth) {
@@ -406,12 +632,41 @@ static Target *find_target(uint32_t addr, int depth) {
     return NULL;
 }
 
+int render_is_screen(uint32_t addr) { /* 1: the colour surface at addr is a screen's (pgraph_surface) */
+    Target *t = find_target(addr, 0);
+    return t && t->screen;
+}
+
 /* The game locked a surface it rendered to read it: copy the host target back into guest memory (only the host
  * target was ever drawn). Forza saves a car's paint by rendering the livery into 512x512 and 1024x1024 A8R8G8B8
  * targets and compressing them to DXT5 itself, and the car's icon by copying 128x64 of the screen: they were saved
  * as zeros, a near-black car in races and My Cars and a black icon. fmt and size are the D3D resource's Format and
  * Size; 32-bit colour only. Each guest pixel is the average of the host pixels over it. */
 static void screenshot(ID3D11Texture2D *tex, const char *path);
+static void pass(ID3D11RenderTargetView *rtv, const D3D11_VIEWPORT *vp, ID3D11PixelShader *ps,
+                 ID3D11ShaderResourceView *src, const float *cb, int over);
+static void blit(ID3D11Texture2D *dst, const D3D11_VIEWPORT *vp, ID3D11ShaderResourceView *src, int over);
+
+/* `tex` as 8-bit colour for the CPU to read: itself, or an HDR one's copy cut off at white; NULL if there is no memory.
+ * The caller releases it */
+static ID3D11Texture2D *in_8bit(ID3D11Texture2D *tex) {
+    D3D11_TEXTURE2D_DESC td;
+    ID3D11Texture2D_GetDesc(tex, &td);
+    if (td.Format != SCREEN_FORMAT(1)) {
+        ID3D11Texture2D_AddRef(tex);
+        return tex;
+    }
+    td.Format = SCREEN_FORMAT(0), td.Usage = D3D11_USAGE_DEFAULT, td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    td.CPUAccessFlags = td.MiscFlags = 0;
+    ID3D11Texture2D *copy = NULL;
+    ID3D11ShaderResourceView *srv;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)tex, NULL, &srv))) return NULL;
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &copy)))
+        blit(copy, &(D3D11_VIEWPORT){0, 0, (float)td.Width, (float)td.Height, 0, 1}, srv, 0);
+    ID3D11ShaderResourceView_Release(srv);
+    return copy;
+}
+
 static void render_readback_(uint32_t addr, uint32_t fmt, uint32_t size) {
     Target *t = find_target(addr, 0);
     uint32_t color = (fmt >> 8) & 0xFF, lin = color == 0x12 || color == 0x1E; /* LIN_A8R8G8B8, LIN_X8R8G8B8 */
@@ -430,9 +685,15 @@ static void render_readback_(uint32_t addr, uint32_t fmt, uint32_t size) {
     uint32_t sy = td.Height / t->h * dh / h;
     if (fx < 1 || !sy) return;
     td.Usage = D3D11_USAGE_STAGING, td.BindFlags = 0, td.CPUAccessFlags = D3D11_CPU_ACCESS_READ, td.MiscFlags = 0;
-    ID3D11Texture2D *st;
-    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &st))) return;
-    ID3D11DeviceContext1_CopyResource(g_ctx, (ID3D11Resource *)st, (ID3D11Resource *)t->tex);
+    td.Format = SCREEN_FORMAT(0);
+    ID3D11Texture2D *st, *from = in_8bit(t->tex);
+    if (!from) return;
+    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &st))) {
+        ID3D11Texture2D_Release(from);
+        return;
+    }
+    ID3D11DeviceContext1_CopyResource(g_ctx, (ID3D11Resource *)st, (ID3D11Resource *)from);
+    ID3D11Texture2D_Release(from);
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(ID3D11DeviceContext1_Map(g_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
         for (uint32_t y = 0; y < h; y++)
@@ -475,33 +736,45 @@ static void release_target(Target *t) {
     memset(t, 0, sizeof *t);
 }
 
-/* a copy of colour target t, for a draw that reads the target it draws into (D3D cannot bind it both ways); one,
- * remade when the size changes */
-static ID3D11ShaderResourceView *target_copy(Target *t) {
-    static ID3D11Texture2D *tex;
-    static ID3D11ShaderResourceView *srv;
+/* a copy of the top-left w x h (guest pixels) of colour target t, for texture unit `unit`: for a draw that reads the
+ * target it draws into (D3D cannot bind it both ways), and for a texture smaller than the target, which must end where it
+ * does: what lies past it is older pictures. The paint shop draws each sponsor's logo at the same address, in its own
+ * height, and reads past its edge for the border colour (#28). One a unit, remade when the size changes */
+static ID3D11ShaderResourceView *target_copy(Target *t, uint32_t w, uint32_t h, int unit) {
+    static ID3D11Texture2D *texs[4];
+    static ID3D11ShaderResourceView *srvs[4];
+    ID3D11Texture2D **tex = &texs[unit];
+    ID3D11ShaderResourceView **srv = &srvs[unit];
     D3D11_TEXTURE2D_DESC td, cd;
     ID3D11Texture2D_GetDesc(t->tex, &td);
-    if (tex) ID3D11Texture2D_GetDesc(tex, &cd);
-    if (!tex || cd.Width != td.Width || cd.Height != td.Height || cd.Format != td.Format) {
-        if (srv) ID3D11ShaderResourceView_Release(srv), srv = NULL;
-        if (tex) ID3D11Texture2D_Release(tex), tex = NULL;
+    td.Width = td.Width * w / t->w, td.Height = td.Height * h / t->h;
+    if (*tex) ID3D11Texture2D_GetDesc(*tex, &cd);
+    if (!*tex || cd.Width != td.Width || cd.Height != td.Height || cd.Format != td.Format) {
+        if (*srv) ID3D11ShaderResourceView_Release(*srv), *srv = NULL;
+        if (*tex) ID3D11Texture2D_Release(*tex), *tex = NULL;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &tex)) ||
-            FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)tex, NULL, &srv))) {
-            if (tex) ID3D11Texture2D_Release(tex), tex = NULL;
+        if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, tex)) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)*tex, NULL, srv))) {
+            if (*tex) ID3D11Texture2D_Release(*tex), *tex = NULL;
             return g_dummy_srv;
         }
     }
-    ID3D11DeviceContext1_CopyResource(g_ctx, (ID3D11Resource *)tex, (ID3D11Resource *)t->tex);
-    return srv;
+    D3D11_BOX b = {0, 0, 0, td.Width, td.Height, 1};
+    ID3D11DeviceContext1_CopySubresourceRegion(g_ctx, (ID3D11Resource *)*tex, 0, 0, 0, 0, (ID3D11Resource *)t->tex, 0, &b);
+    return *srv;
 }
 
 /* host target for a colour (depth = 0) or depth surface, created or resized on demand */
 static Target *target(uint32_t addr, uint32_t w, uint32_t h, int depth) {
     Target *t = find_target(addr, depth);
     if (t && t->w >= w && t->h >= h) return t;
+    int undrawn = depth && (!t || t->rewritten);
     if (t) {
+        Target *big = depth ? NULL : find_target(addr, WAITING);
+        if (big && big->w == t->w && w <= t->w && big->h >= h) { /* back to the bigger surface (render_draw), split screen's: as wide */
+            t->depth = WAITING, big->depth = 0;
+            return big;
+        }
         if (t->w > w) w = t->w;
         if (t->h > h) h = t->h;
         release_target(t);
@@ -530,7 +803,8 @@ static Target *target(uint32_t addr, uint32_t w, uint32_t h, int depth) {
     td.Height = h * RENDER_SCALE;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = depth ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_B8G8R8A8_UNORM; /* depth: readable as a shadow map */
+    int hdr = g_hdr && screen && !depth;
+    td.Format = depth ? DXGI_FORMAT_R24G8_TYPELESS : SCREEN_FORMAT(hdr); /* depth: readable as a shadow map */
     td.SampleDesc.Count = 1;
     td.BindFlags = (depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET) | D3D11_BIND_SHADER_RESOURCE;
     HRESULT hr = ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &t->tex);
@@ -549,12 +823,37 @@ static Target *target(uint32_t addr, uint32_t w, uint32_t h, int depth) {
     t->addr = addr;
     t->w = w;
     t->h = h;
-    t->hw = td.Width, t->hh = td.Height, t->wide = wide;
-    t->depth = depth;
+    t->hw = td.Width, t->hh = td.Height, t->wide = wide, t->screen = screen;
+    t->depth = depth, t->hdr = hdr, t->rewritten = undrawn;
     g_targets_made++;
     t->used = g_frame;
     if (ktrace()) fprintf(stderr, "[render] %s target %08X %ux%u\n", depth ? "depth" : "colour", addr, w, h);
     return t;
+}
+
+/* HDR came on or went off: the screen's surfaces in its format, their pictures kept. Without the memory for one, it stays
+ * as it is: each draw goes by its own surface's */
+static void targets_hdr(void) {
+    for (int i = 0; i < MAX_TARGETS; i++) {
+        Target *t = &g_targets[i], old = *t;
+        if (!t->tex || !t->screen || t->depth == 1 || t->hdr == g_hdr) continue;
+        D3D11_TEXTURE2D_DESC td;
+        ID3D11Texture2D_GetDesc(t->tex, &td);
+        td.Format = SCREEN_FORMAT(g_hdr);
+        t->tex = NULL, t->rtv = NULL, t->srv = NULL;
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &t->tex)) &&
+            SUCCEEDED(ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)t->tex, NULL, &t->rtv)) &&
+            SUCCEEDED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)t->tex, NULL, &t->srv))) {
+            blit(t->tex, &(D3D11_VIEWPORT){0, 0, (float)t->hw, (float)t->hh, 0, 1}, old.srv, 0);
+            t->hdr = g_hdr;
+        } else { /* the new one goes instead */
+            Target new = *t;
+            *t = old, old = new;
+        }
+        if (old.rtv) ID3D11RenderTargetView_Release(old.rtv);
+        if (old.srv) ID3D11ShaderResourceView_Release(old.srv);
+        if (old.tex) ID3D11Texture2D_Release(old.tex);
+    }
 }
 
 static void upload(ID3D11Buffer **buf, UINT *size, UINT bind, const void *data, UINT bytes);
@@ -649,6 +948,39 @@ static void depth_rect_clear(Target *z, const D3D11_RECT *r, UINT which, float d
     ID3D11DeviceContext1_OMSetRenderTargets(g_ctx, 0, NULL, NULL);
 }
 
+/* Does ClearView clear just its rect on this card? A D3D11.1 call that 11_0 cards get through the runtime (#31), and
+ * not testable here on one: an 8x8 target cleared black, a 4x4 rect red, read back. If not, render_clear draws. */
+static void clearview_check(void) {
+    g_clearview_ok = 1; /* unless the readback says otherwise */
+    D3D11_TEXTURE2D_DESC td = {8, 8, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_RENDER_TARGET, 0, 0};
+    ID3D11Texture2D *tex = NULL, *st = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &tex);
+    td.Usage = D3D11_USAGE_STAGING, td.BindFlags = 0, td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &st);
+    if (tex) ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)tex, NULL, &rtv);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (rtv && st) {
+        const float black[4] = {0, 0, 0, 0}, red[4] = {1, 0, 0, 1};
+        const D3D11_RECT r = {2, 2, 6, 6};
+        ID3D11DeviceContext1_ClearRenderTargetView(g_ctx, rtv, black);
+        ID3D11DeviceContext1_ClearView(g_ctx, (ID3D11View *)rtv, red, &r, 1);
+        ID3D11DeviceContext1_CopyResource(g_ctx, (ID3D11Resource *)st, (ID3D11Resource *)tex);
+        if (SUCCEEDED(ID3D11DeviceContext1_Map(g_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+            uint32_t in = ((uint32_t *)((uint8_t *)m.pData + 3 * m.RowPitch))[3], out = ((uint32_t *)m.pData)[0];
+            ID3D11DeviceContext1_Unmap(g_ctx, (ID3D11Resource *)st, 0);
+            g_clearview_ok = in == 0xFFFF0000 && out == 0;
+            if (!g_clearview_ok)
+                fprintf(stderr, "[render] ClearView missed its rect here (%08X inside, %08X outside): clears are drawn\n",
+                        in, out);
+        }
+    }
+    if (rtv) ID3D11RenderTargetView_Release(rtv);
+    if (st) ID3D11Texture2D_Release(st);
+    if (tex) ID3D11Texture2D_Release(tex);
+}
+
 /* a clear rect (guest pixels, inclusive) in the target's host pixels */
 static D3D11_RECT clear_rect(const Target *t, const Surface *s, int x0, int y0, int x1, int y1) {
     float xs = (float)t->hw / t->w; /* host pixels per guest pixel across */
@@ -661,6 +993,7 @@ static D3D11_RECT clear_rect(const Target *t, const Surface *s, int x0, int y0, 
     return r;
 }
 
+static void hud_cleared(uint32_t addr);
 void render_clear(const Surface *s, uint32_t flags, uint32_t argb, uint32_t zstencil, int x0, int y0, int x1, int y1) {
     if (s->ui_w) { /* a front-end rect: stretch it as pgraph_surface stretches the draws */
         int w = (int)(s->width / s->aa_x), h = (int)(s->height / s->aa_y);
@@ -670,10 +1003,11 @@ void render_clear(const Surface *s, uint32_t flags, uint32_t argb, uint32_t zste
     if ((flags & 0xF0) && s->color_addr) { /* NV097_CLEAR_SURFACE: [4] R, [5] G, [6] B, [7] A */
         Target *t = target(s->color_addr, s->width, s->height, 0);
         t->mem_valid = t->rewritten = 0;
+        if (flags & 0x70) hud_cleared(s->color_addr);
         D3D11_RECT r = clear_rect(t, s, x0, y0, x1, y1);
         float c[4] = {((argb >> 16) & 0xFF) / 255.0f, ((argb >> 8) & 0xFF) / 255.0f, (argb & 0xFF) / 255.0f,
                       (argb >> 24) / 255.0f};
-        if ((flags & 0xF0) == 0xF0) ID3D11DeviceContext1_ClearView(g_ctx, (ID3D11View *)t->rtv, c, &r, 1);
+        if ((flags & 0xF0) == 0xF0 && g_clearview_ok) ID3D11DeviceContext1_ClearView(g_ctx, (ID3D11View *)t->rtv, c, &r, 1);
         else masked_clear(t, &r, c, (UINT8)((flags >> 4) & 15));
     }
     if ((flags & 3) && s->zeta_addr) {
@@ -725,22 +1059,37 @@ static struct {
 static volatile LONG64 g_compile_ticks; /* FPSLOG */
 static volatile LONG g_compiles;
 
+/* SHADERSLOW=ms (a test): each compile takes that much longer and the disk cache is not read, as on a slow PC */
+static int shader_slow(void) {
+    static int ms = -1;
+    if (ms < 0) ms = getenv("SHADERSLOW") ? atoi(getenv("SHADERSLOW")) : 0;
+    return ms;
+}
+
 /* compiled, made and written to the cache, on the draw's thread or a worker's (the device is free-threaded) */
+/* the device's shader for compiled code, also written to the cache (path); the code is released */
+static void *created(ID3DBlob *code, int pixel, const char *path, HRESULT *hr) {
+    void *bytes = ID3D10Blob_GetBufferPointer(code), *sh = NULL;
+    size_t size = ID3D10Blob_GetBufferSize(code);
+    *hr = pixel ? ID3D11Device_CreatePixelShader(g_dev, bytes, size, NULL, (ID3D11PixelShader **)&sh)
+                : ID3D11Device_CreateVertexShader(g_dev, bytes, size, NULL, (ID3D11VertexShader **)&sh);
+    FILE *f;
+    if (SUCCEEDED(*hr) && (f = fopen(path, "wb"))) fwrite(bytes, 1, size, f), fclose(f);
+    ID3D10Blob_Release(code);
+    return SUCCEEDED(*hr) ? sh : NULL;
+}
+
 static void *compile_shader(const char *src, int pixel, const char *path) {
     LARGE_INTEGER c0, c1; /* FPSLOG */
     QueryPerformanceCounter(&c0);
     ID3DBlob *code = compile(src, pixel ? "ps_5_0" : "vs_5_0");
+    if (shader_slow()) Sleep(shader_slow());
     QueryPerformanceCounter(&c1);
     InterlockedExchangeAdd64(&g_compile_ticks, c1.QuadPart - c0.QuadPart);
     InterlockedIncrement(&g_compiles), InterlockedIncrement((volatile LONG *)&g_compiles_made);
-    void *bytes = ID3D10Blob_GetBufferPointer(code), *sh = NULL;
-    size_t size = ID3D10Blob_GetBufferSize(code);
-    HRESULT hr = pixel ? ID3D11Device_CreatePixelShader(g_dev, bytes, size, NULL, (ID3D11PixelShader **)&sh)
-                       : ID3D11Device_CreateVertexShader(g_dev, bytes, size, NULL, (ID3D11VertexShader **)&sh);
-    FILE *f;
-    if (SUCCEEDED(hr) && (f = fopen(path, "wb"))) fwrite(bytes, 1, size, f), fclose(f);
-    ID3D10Blob_Release(code);
-    if (FAILED(hr)) fail("create shader", hr);
+    HRESULT hr;
+    void *sh = created(code, pixel, path, &hr);
+    if (!sh) fail("create shader", hr);
     return sh;
 }
 
@@ -770,6 +1119,25 @@ static void *finished(void *p, int wait) {
     return j->shader;
 }
 
+/* shadercache/<hash>.vs/.ps next to the exe: compiled once, ever (a compile took ~35 ms, a stutter each time a new car,
+ * track or effect came on screen); the name is the source's hash, so changed generators miss */
+static const char *cache_dir(void) {
+    static char dir[MAX_PATH];
+    if (!dir[0]) {
+        char d[MAX_PATH];
+        GetModuleFileNameA(NULL, d, MAX_PATH);
+        char *slash = strrchr(d, '\\');
+        strcpy(slash ? slash + 1 : d, "shadercache");
+        CreateDirectoryA(d, NULL);
+        strcpy(dir, d);
+    }
+    return dir;
+}
+static uint64_t cache_hash(const char *src, int pixel) { return fnv(src, strlen(src), FNV0 + pixel); }
+static void cache_path(const char *src, int pixel, char *path) {
+    snprintf(path, MAX_PATH, "%s/%016llX.%s", cache_dir(), (unsigned long long)cache_hash(src, pixel), pixel ? "ps" : "vs");
+}
+
 static void *shader(const char *src, int pixel, int wait) {
     uint64_t h = fnv(src, strlen(src), FNV0 + pixel);
     int i, free_slot = -1;
@@ -783,20 +1151,11 @@ static void *shader(const char *src, int pixel, int wait) {
         if (!g_shaders[i].shader && !g_shaders[i].job && free_slot < 0) free_slot = i;
     }
     if (free_slot < 0) fail("shader cache full", 0);
-    /* shadercache/<hash>.vs/.ps next to the exe: compiled once, ever (a compile took ~35 ms, a stutter each time a
-     * new car, track or effect came on screen); the name is the source's hash, so changed generators miss */
-    static char dir[MAX_PATH];
-    if (!dir[0]) {
-        GetModuleFileNameA(NULL, dir, MAX_PATH);
-        char *slash = strrchr(dir, '\\');
-        strcpy(slash ? slash + 1 : dir, "shadercache");
-        CreateDirectoryA(dir, NULL);
-    }
     char path[MAX_PATH];
-    snprintf(path, sizeof path, "%s/%016llX.%s", dir, (unsigned long long)h, pixel ? "ps" : "vs");
+    cache_path(src, pixel, path);
     void *sh = NULL;
     HRESULT hr = E_FAIL;
-    FILE *f = fopen(path, "rb");
+    FILE *f = shader_slow() ? NULL : fopen(path, "rb");
     if (f) { /* a cached file that will not load (cut short by a crash) is compiled again */
         fseek(f, 0, SEEK_END);
         size_t size = (size_t)ftell(f);
@@ -856,6 +1215,251 @@ static void **keyed(int pixel, uint64_t key) {
             return &g_keyed[pixel][i].shader;
         }
     }
+}
+
+/* ---------------- shader warm-up ---------------- */
+
+/* A shader is generated from the GPU's state at the first draw that needs it, and compiled then: a stutter, or in a
+ * race the draw left out for a frame or two (a flicker). An update that changes the generators changes every source,
+ * so all of them compile again. So each new shader's inputs (its vertex program and attribute formats, or the pixel
+ * stage's registers) go to shadercache/inputs.bin, once they rebuild the same source; at start a thread rebuilds
+ * them all with this build's generators and compiles those the cache lacks, before a race needs them.
+ * A record: u16 size, u8 kind (W_*), u8 mv (W_PSH: psh_generate's mode), then W_VSH: u32 start, u32 n, u32 vf[16],
+ * the n instructions; W_VFIXED: u32 vf[16]; W_PSH: (method, value) pairs, PSH_METHODS of them in this version. All
+ * sizes are multiples of 4.
+ * SHADERWARM=0 (a test): none kept or warmed. */
+enum { W_VSH, W_VFIXED, W_PSH };
+#define WARM_MAGIC 0x31495752u /* "RWI1" */
+#define WARM_SEEN 16384        /* records known (a power of two); at 3/4 full no more are kept */
+static uint64_t g_warm_seen[WARM_SEEN];
+static int g_warm_known;
+static FILE *g_warm_file;
+static volatile LONG g_warm_total, g_warm_done, g_warm_busy; /* records, those done, compiling (version_text shows it) */
+
+/* 1 if the record was known already, else it is now */
+static int warm_known(uint64_t h) {
+    h |= 1;
+    for (uint32_t i = (uint32_t)h & (WARM_SEEN - 1);; i = (i + 1) & (WARM_SEEN - 1)) {
+        if (g_warm_seen[i] == h) return 1;
+        if (!g_warm_seen[i]) {
+            if (g_warm_known >= WARM_SEEN * 3 / 4) return 1;
+            g_warm_seen[i] = h, g_warm_known++;
+            return 0;
+        }
+    }
+}
+
+/* the source a record's inputs make, as render_draw does; 0 for a record this build cannot read. With the GPU lock:
+ * the generators, and these arrays, are shared */
+static int warm_rebuild(const uint8_t *r, size_t size, char *dst, size_t cap, int *pixel) {
+    static uint32_t prog[136][4], k[KELVIN_SIZE];
+    const uint32_t *w = (const uint32_t *)(r + 4);
+    int kind = r[2], mv = r[3];
+    if (kind == W_VSH && size >= 76) {
+        uint32_t start = w[0], n = w[1];
+        if (start >= 136 || !n || n > 136 - start || size != 76 + n * 16) return 0;
+        memset(prog, 0, sizeof prog);
+        memcpy(prog[start], w + 18, n * 16);
+        vsh_generate((const uint32_t(*)[4])prog, (int)start, w + 2, dst, cap, mv);
+    } else if (kind == W_VFIXED && size == 68) {
+        vsh_fixed(w, dst, cap, mv);
+    } else if (kind == W_PSH && size > 4 && size % 8 == 4) { /* any number of pairs: an older version kept fewer */
+        memset(k, 0, sizeof k);
+        for (size_t i = 0; i < size / 8; i++)
+            if (w[2 * i] < KELVIN_SIZE * 4) k[KM(w[2 * i])] = w[2 * i + 1];
+        psh_generate(k, dst, cap, mv);
+    } else return 0;
+    *pixel = kind == W_PSH;
+    return 1;
+}
+
+/* keeps a new shader's inputs, once they rebuild its source (else a generator reads something they leave out) */
+static void warm_keep(uint8_t *r, size_t size, const char *src) {
+    static char check[65536];
+    static int differed;
+    int pixel;
+    if (!g_warm_file) return;
+    r[0] = (uint8_t)size, r[1] = (uint8_t)(size >> 8);
+    if (warm_known(hash_bytes(r, size, 0))) return;
+    if (!warm_rebuild(r, size, check, sizeof check, &pixel) || strcmp(check, src)) {
+        if (!differed++) fprintf(stderr, "[render] shader warm-up: a %s shader's inputs make another source; not kept\n",
+                                 r[2] == W_PSH ? "pixel" : "vertex");
+        return;
+    }
+    fwrite(r, 1, size, g_warm_file);
+    fflush(g_warm_file);
+}
+static void warm_keep_vs(const Draw *d, const uint32_t *vf, int mv, const char *src) {
+    static uint32_t r[(76 + 136 * 16) / 4];
+    uint8_t *b = (uint8_t *)r;
+    b[2] = d->program ? W_VSH : W_VFIXED, b[3] = (uint8_t)mv;
+    if (!d->program) {
+        memcpy(r + 1, vf, 64);
+        warm_keep(b, 68, src);
+        return;
+    }
+    uint32_t n = (uint32_t)vsh_length(d->program, d->program_start);
+    if (!n) return;
+    r[1] = (uint32_t)d->program_start, r[2] = n;
+    memcpy(r + 3, vf, 64);
+    memcpy(r + 19, d->program[d->program_start], n * 16);
+    warm_keep(b, 76 + n * 16, src);
+}
+static void warm_keep_ps(const uint32_t *k, int mode, const char *src) {
+    static uint32_t r[1 + 2 * PSH_METHODS], m[PSH_METHODS];
+    uint8_t *b = (uint8_t *)r;
+    b[2] = W_PSH, b[3] = (uint8_t)mode;
+    psh_methods(m);
+    for (int i = 0; i < PSH_METHODS; i++) { /* only the bits psh_key reads: else every texture bound at a key's first
+                                             * draw (its size, mips, filtering) made a record of its own */
+        uint32_t v = k[KM(m[i])];
+        if (m[i] >= 0x1B04 && m[i] < 0x1C04) v &= (m[i] & 0xF) == 4 ? 0xFFFC : 0x40000000; /* format, control 0 */
+        else if (m[i] == 0x0290) v &= 0x10000;                                            /* w-buffered */
+        r[1 + 2 * i] = m[i], r[2 + 2 * i] = v;
+    }
+    warm_keep(b, 4 + PSH_METHODS * 8, src);
+}
+
+typedef struct {
+    uint8_t *data;
+    size_t size;
+} WarmFile;
+
+/* the cache files the records name (their sources' hashes), as the warm-up rebuilds them; a set of WARM_SEEN */
+static uint64_t g_named[WARM_SEEN];
+static void set_add(uint64_t *set, uint64_t h) {
+    for (uint32_t i = (uint32_t)(h |= 1) & (WARM_SEEN - 1), n = 0; n < WARM_SEEN; i = (i + 1) & (WARM_SEEN - 1), n++)
+        if (set[i] == h || !set[i]) {
+            set[i] = h;
+            return;
+        }
+}
+static int set_has(const uint64_t *set, uint64_t h) {
+    for (uint32_t i = (uint32_t)(h |= 1) & (WARM_SEEN - 1), n = 0; n < WARM_SEEN && set[i]; i = (i + 1) & (WARM_SEEN - 1), n++)
+        if (set[i] == h) return 1;
+    return 0;
+}
+
+/* When the shader generators (shaders.c) were first seen (a FILETIME), from shadercache/generator.txt: a file written
+ * before it and named by no record is another version's (an update leaves every shader it changed behind: ~4,100
+ * files had gathered on one PC). 0: unknown, nothing is removed. */
+static uint64_t g_gen_since;
+
+static void cache_clean(void) {
+    char pat[MAX_PATH];
+    snprintf(pat, sizeof pat, "%s/*.?s", cache_dir());
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    int removed = 0;
+    uint64_t bytes = 0;
+    for (BOOL ok = h != INVALID_HANDLE_VALUE; ok && g_gen_since; ok = FindNextFileA(h, &fd)) {
+        char *end, path[MAX_PATH];
+        const char *name = fd.cFileName;
+        if (strlen(name) != 19 || (strcmp(name + 16, ".vs") && strcmp(name + 16, ".ps"))) continue;
+        uint64_t x = _strtoui64(name, &end, 16), written = (uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32 |
+                                                            fd.ftLastWriteTime.dwLowDateTime;
+        if (end != name + 16 || written >= g_gen_since || set_has(g_named, x)) continue;
+        snprintf(path, sizeof path, "%s/%s", cache_dir(), name);
+        if (DeleteFileA(path)) removed++, bytes += (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow;
+    }
+    if (h != INVALID_HANDLE_VALUE) FindClose(h);
+    if (removed) fprintf(stderr, "[render] shader cache: %d files of other versions removed (%.1f MB)\n", removed, bytes / 1e6);
+}
+
+/* g_gen_since: the stamp kept with when it was first seen, or this build's stamp now */
+static void generator_seen(void) {
+    char path[MAX_PATH], line[128] = "";
+    unsigned long long since = 0;
+    snprintf(path, sizeof path, "%s/generator.txt", cache_dir());
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (!fgets(line, sizeof line, f) || fscanf(f, "%llu", &since) != 1) since = 0;
+        fclose(f);
+    }
+    line[strcspn(line, "\r\n")] = 0;
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t now = (uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
+    if (strcmp(line, shaders_stamp()) || !since || since > now) { /* later than now: the clock was ahead then */
+        since = now;
+        if ((f = fopen(path, "w")) != NULL) fprintf(f, "%s\n%llu\n", shaders_stamp(), since), fclose(f);
+        else since = 0;
+    }
+    /* a day's margin: a file's time can come from another clock (a network drive's) or convention (FAT's local time,
+     * read an hour off after a change to summer time); an older version's leftovers wait for the next update then */
+    g_gen_since = since > 864000000000ull ? since - 864000000000ull : 0;
+}
+
+static DWORD WINAPI warm_proc(void *p) {
+    thread_name("shader warm-up");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); /* the game first */
+    WarmFile *in = p;
+    static char src[65536];
+    LARGE_INTEGER f, t0, t1;
+    QueryPerformanceFrequency(&f), QueryPerformanceCounter(&t0);
+    int records = 0, compiled = 0, failed = 0;
+    for (size_t at = 4; at + 4 <= in->size; at += in->data[at] | (size_t)in->data[at + 1] << 8) records++;
+    g_warm_total = records, records = 0; /* for version_text's "Preparing graphics" */
+    for (size_t at = 4, size; at + 4 <= in->size; at += size, records++, g_warm_done = records) {
+        const uint8_t *r = in->data + at;
+        size = r[0] | (size_t)r[1] << 8;
+        int pixel, ok;
+        gpu_enter();
+        ok = warm_rebuild(r, size, src, sizeof src, &pixel);
+        gpu_leave();
+        char path[MAX_PATH];
+        if (!ok) continue;
+        cache_path(src, pixel, path);
+        set_add(g_named, cache_hash(src, pixel));
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) continue; /* cached */
+        g_warm_busy = 1; /* compiling: shown from now on */
+        ID3DBlob *code = compile_try(src, pixel ? "ps_5_0" : "vs_5_0");
+        if (shader_slow()) Sleep(shader_slow());
+        HRESULT hr;
+        void *sh = code ? created(code, pixel, path, &hr) : NULL;
+        if (sh) compiled++, IUnknown_Release((IUnknown *)sh);
+        else failed++;
+    }
+    g_warm_busy = 0;
+    QueryPerformanceCounter(&t1);
+    fprintf(stderr, "[render] shader warm-up: %d of %d compiled (%d failed) in %.1f s\n", compiled, records, failed,
+            (t1.QuadPart - t0.QuadPart) / (double)f.QuadPart);
+    free(in->data), free(in);
+    cache_clean();
+    return 0;
+}
+
+/* the kept inputs read (the records known, a cut-short last one dropped), the file opened to keep more, and a
+ * thread warming the cache from them */
+static void warm_start(void) {
+    if (getenv("SHADERWARM") && !atoi(getenv("SHADERWARM"))) return;
+    generator_seen();
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s/inputs.bin", cache_dir());
+    uint8_t *data = NULL;
+    size_t size = 0, good = 4;
+    uint32_t magic = WARM_MAGIC;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (n > 0 && (data = malloc((size_t)n)) && fread(data, 1, (size_t)n, f) == (size_t)n) size = (size_t)n;
+        fclose(f);
+    }
+    if (size < 4 || memcmp(data, &magic, 4)) size = 0; /* none yet, or another format: started again */
+    for (size_t at = 4, s; at + 4 <= size && (s = data[at] | (size_t)data[at + 1] << 8) >= 4 && s % 4 == 0 &&
+                           at + s <= size;
+         at += s)
+        warm_known(hash_bytes(data + at, s, 0)), good = at + s;
+    /* no other writer: a second game at once (Play pressed twice) appended from its own place over this one's records */
+    if ((g_warm_file = _fsopen(path, size ? "r+b" : "wb", _SH_DENYWR)) != NULL) {
+        if (size) fseek(g_warm_file, (long)good, SEEK_SET); /* new records go on from the last whole one */
+        else fwrite(&magic, 4, 1, g_warm_file), fflush(g_warm_file);
+    }
+    WarmFile *w = good > 4 ? malloc(sizeof *w) : NULL;
+    if (w) w->data = data, w->size = good, CloseHandle(CreateThread(NULL, 0, warm_proc, w, 0, NULL));
+    else free(data);
 }
 
 /* ---------------- textures ---------------- */
@@ -999,8 +1603,9 @@ static Target *texture_target(const TexDesc *t) {
     return rt && !rt->rewritten ? rt : NULL;
 }
 
-/* host view for texture unit `t`; *scale gets the coordinate scale for unnormalised (rect) textures */
-static ID3D11ShaderResourceView *texture(const TexDesc *t, float scale[2], int ui) {
+/* host view for texture unit `t`; *scale gets the coordinate scale for unnormalised (rect) textures. ui_u: a front-end
+ * quad's largest u (0: not a quad), -1 for any other draw */
+static ID3D11ShaderResourceView *texture(const TexDesc *t, int unit, float scale[2], float ui_u) {
     scale[0] = scale[1] = 1;
     int kind = tex_kind(t->format);
     ID3D11ShaderResourceView *video = kind == TK_2D ? video_for(t->addr) : NULL;
@@ -1028,16 +1633,22 @@ static ID3D11ShaderResourceView *texture(const TexDesc *t, float scale[2], int u
     }
     Target *rt = texture_target(t);
     if (rt) { /* render-to-texture */
-        uint32_t color = (t->format >> 8) & 0xFF;
-        if (color >= 0x10 && color != 0x19 && color != 0x1A) { /* linear: unnormalised coordinates */
+        uint32_t color = (t->format >> 8) & 0xFF, lin = color >= 0x10 && color != 0x19 && color != 0x1A, w = rt->w, h = rt->h;
+        uint32_t tw = lin ? t->rect >> 16 : 1u << ((t->format >> 20) & 15), th = lin ? t->rect & 0xFFFF : 1u << ((t->format >> 24) & 15);
+        ID3D11ShaderResourceView *srv = rt->srv;
+        if (!rt->screen && tw == rt->sw && th == rt->sh && (tw < w || th < h)) w = tw, h = th, srv = target_copy(rt, w, h, unit);
+        if (lin) { /* unnormalised coordinates */
             /* a front-end draw (ui) is 480-line code: it addresses a target the HD-aware post-processing sized for
-             * the HD mode in 480-line texels, as the Assists dialog samples its blurred backdrop (1280x360) as 640x240 */
-            uint32_t hd_w = pgraph_hd_width(), hd_h = hd_w * 9 / 16, w = rt->w, h = rt->h;
-            if (ui && hd_part(w, hd_w) && hd_part(h, hd_h)) w = w * 640 / hd_w, h = h * 480 / hd_h;
+             * the HD mode in 480-line texels, as the Assists dialog samples its blurred backdrop (1280x360) as 640x240.
+             * Not one that reads past those: the TV cameras' depth of field (0004D9D0) addresses its blurred picture in
+             * that picture's own texels, and came out in the screen's top-left corner (#43) */
+            uint32_t hd_w = pgraph_hd_width(), hd_h = hd_w * 9 / 16;
+            if (ui_u >= 0 && hd_part(w, hd_w) && hd_part(h, hd_h) && ui_u <= w * 640 / hd_w + 1)
+                w = w * 640 / hd_w, h = h * 480 / hd_h;
             scale[0] = 1.0f / w;
             scale[1] = 1.0f / h;
         }
-        return rt->srv;
+        return srv;
     }
     uint32_t size = texture_guest_size(t);
     if (!size) {
@@ -1248,10 +1859,10 @@ static D3D11_STENCIL_OP stencil_op(uint32_t v) {
     }
 }
 
-static void apply_states(int mv) {
+static void apply_states(int mv, int layer) { /* layer: the HUD's (Hud), its alpha what is left of the picture below */
     uint32_t en = g_k[KM(0x0304)], sf = g_k[KM(0x0344)], df = g_k[KM(0x0348)], eq = g_k[KM(0x0350)];
     uint32_t mask = g_k[KM(0x0358)];
-    uint64_t key = (uint64_t)en << 63 ^ (uint64_t)sf << 40 ^ (uint64_t)df << 20 ^ eq ^ (uint64_t)mask << 32 ^ (uint64_t)mv << 62;
+    uint64_t key = (uint64_t)en << 63 ^ (uint64_t)sf << 40 ^ (uint64_t)df << 20 ^ eq ^ (uint64_t)mask << 32 ^ (uint64_t)mv << 62 ^ (uint64_t)layer << 60;
     ID3D11BlendState *bs = cached_state(0, key);
     if (!bs) {
         D3D11_BLEND_DESC d = {0};
@@ -1269,6 +1880,10 @@ static void apply_states(int mv) {
                                    (mask & 0x00010000 ? D3D11_COLOR_WRITE_ENABLE_RED : 0) |
                                    (mask & 0x00000100 ? D3D11_COLOR_WRITE_ENABLE_GREEN : 0) |
                                    (mask & 0x00000001 ? D3D11_COLOR_WRITE_ENABLE_BLUE : 0);
+        if (layer) {
+            if (!en) t->SrcBlend = D3D11_BLEND_ONE, t->DestBlend = t->DestBlendAlpha = D3D11_BLEND_ZERO, t->BlendOp = t->BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            t->BlendEnable = TRUE, t->SrcBlendAlpha = D3D11_BLEND_ZERO, t->RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        }
         ID3D11Device_CreateBlendState(g_dev, &d, &bs);
         store_state(0, key, bs);
     }
@@ -1348,6 +1963,9 @@ void render_anisotropy(int n) { /* other threads' way in: with the GPU lock */
     gpu_leave();
 }
 
+static int g_shadows; /* SHADOW QUALITY: 1 high (shaders.c) */
+void render_shadows(int high) { g_shadows = high; }
+
 static ID3D11SamplerState *sampler(const TexDesc *t) {
     /* ADDRESS: u [3:0], v [11:8], p [19:16] (1 wrap, 2 mirror, 3 clamp-to-edge, 4 border, 5 clamp); FILTER: min [23:16],
      * mag [27:24] */
@@ -1418,11 +2036,14 @@ static void upload(ID3D11Buffer **buf, UINT *size, UINT bind, const void *data, 
 static uint8_t *ring_map(Ring *r, UINT bind, UINT bytes, UINT align, UINT *at) {
     *at = (r->used + align - 1) / align * align;
     D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
-    if (*at + bytes > r->size || (r == &g_vring && !g_vring_ok)) {
-        if (bytes > r->size / 4) { /* made (again) room for four of these at least */
+    /* no NO_OVERWRITE on it (a card without the D3D 11.1 extras): each draw discards it, so it holds one draw's
+     * bytes, not 4 MB: discarding 4 MB a draw cost 7 ms a frame in push buffer time (RENDER_NO111=2) */
+    int each = r == &g_vring && !g_vring_ok;
+    if (*at + bytes > r->size || each) {
+        if (each ? bytes > r->size : bytes > r->size / 4) { /* made (again) room for four of these at least */
             if (r->srv) ID3D11ShaderResourceView_Release(r->srv), r->srv = NULL;
             if (r->buf) ID3D11Buffer_Release(r->buf);
-            r->size = bytes > (1u << 20) ? bytes * 4 : 4u << 20;
+            r->size = each ? (bytes + 0xFFFF) & ~0xFFFFu : bytes > (1u << 20) ? bytes * 4 : 4u << 20;
             int raw = (bind & D3D11_BIND_SHADER_RESOURCE) != 0;
             D3D11_BUFFER_DESC bd = {r->size, D3D11_USAGE_DYNAMIC, bind, D3D11_CPU_ACCESS_WRITE,
                                     raw ? D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS : 0, 0};
@@ -1449,6 +2070,32 @@ static UINT ring_put(Ring *r, UINT bind, const void *data, UINT bytes, UINT alig
     memcpy(ring_map(r, bind, bytes, align, &at), data, bytes);
     ring_unmap(r);
     return at;
+}
+
+typedef struct {
+    ID3D11Texture2D *tex;
+    ID3D11RenderTargetView *rtv;
+    ID3D11ShaderResourceView *srv;
+    ID3D11UnorderedAccessView *uav;
+    UINT w, h;
+    DXGI_FORMAT f;
+} Surf;
+
+static void surf(Surf *s, UINT w, UINT h, DXGI_FORMAT f, UINT bind) { /* w 0: freed */
+    if (s->tex && s->w == w && s->h == h && s->f == f) return;
+    if (s->rtv) ID3D11RenderTargetView_Release(s->rtv);
+    if (s->srv) ID3D11ShaderResourceView_Release(s->srv);
+    if (s->uav) ID3D11UnorderedAccessView_Release(s->uav);
+    if (s->tex) ID3D11Texture2D_Release(s->tex);
+    memset(s, 0, sizeof *s);
+    if (!w) return;
+    D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, f, {1, 0}, D3D11_USAGE_DEFAULT, bind | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &s->tex))) return;
+    ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)s->tex, NULL, &s->srv);
+    if (bind & D3D11_BIND_RENDER_TARGET) ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)s->tex, NULL, &s->rtv);
+    if (bind & D3D11_BIND_UNORDERED_ACCESS)
+        ID3D11Device_CreateUnorderedAccessView(g_dev, (ID3D11Resource *)s->tex, NULL, &s->uav);
+    s->w = w, s->h = h, s->f = f;
 }
 
 /* ---------------- motion vectors, for the temporal upscalers ---------------- */
@@ -1481,6 +2128,13 @@ static const float *prev_constants(uint64_t base, const float (*now)[4]) {
     PrevConstants *cur = g_mvc[g_mvc_cur], *old = g_mvc[g_mvc_cur ^ 1];
     uint64_t key = 0;
     uint32_t i = 0;
+    if (g_mv_draws >= MV_SLOTS * 3 / 4) { /* frames without a read of the scene (its resolve left out while its shader
+                                           * compiles, ~0.3 s each under Proton): start over, or the probe below finds
+                                           * no free slot and never ends (a race frame has ~430 draws) */
+        fprintf(stderr, "[mv] frame %u: %d scene draws and no resolve; started over\n", g_frame, g_mv_draws);
+        for (i = 0; i < MV_SLOTS; i++) cur[i].key = 0;
+        g_mv_draws = g_mv_matched = 0;
+    }
     for (uint32_t occ = 0; occ < 64; occ++) { /* the next free occurrence of the key this frame */
         key = hash_bytes(&occ, 4, base) | 1;
         for (i = (uint32_t)(key % MV_SLOTS); cur[i].key && cur[i].key != key; i = (i + 1) % MV_SLOTS) {}
@@ -1497,7 +2151,11 @@ static const float *prev_constants(uint64_t base, const float (*now)[4]) {
 /* a new frame: this frame's constants become last frame's; the next jitter (Halton 2, 3: 16 points in a pixel) */
 static void motion_frame(void) {
     static uint32_t n;
-    if (g_mvc[0]) g_mvc_cur ^= 1, memset(g_mvc[g_mvc_cur], 0, MV_SLOTS * sizeof(PrevConstants));
+    if (g_mvc[0]) { /* the keys only (12 MB a frame whole): a lookup reads a slot's constants after its key matches, and
+                     * a slot taken is written whole */
+        g_mvc_cur ^= 1;
+        for (int s = 0; s < MV_SLOTS; s++) g_mvc[g_mvc_cur][s].key = 0;
+    }
     uint32_t k = n++ % 16 + 1;
     float h2 = 0, h3 = 0, f;
     uint32_t i;
@@ -1523,6 +2181,20 @@ static void motion_target(Target *t) {
 static uint32_t g_present_w = 640, g_present_h = 480; /* the presented frame's guest size, last we saw */
 static UINT g_present_hw = 640 * DEF_RENDERSCALE;    /* and its host width */
 
+/* The HUD, menus and fades have no jitter and no motion of their own: rebuilt with the picture by DLSS or FSR 3, their
+ * edges shimmered and the race clock smeared. So whatever is drawn without jitter after the last jittered draw goes into
+ * a layer as well, at the size the upscaler makes the picture; it gets the picture without them, and the layer goes over
+ * its result (temporal). The game's own surfaces get it all, as ever. A race draws its HUD on the frame, after the one
+ * draw that brings the scene there; a menu with a car draws itself on the scene, before it. */
+typedef struct {
+    Surf clean; /* the surface without it */
+    Surf layer; /* it alone: colours premultiplied, alpha what is left of the picture below (1 untouched, 0 covered) */
+    int on;     /* there is some */
+} Hud;
+static Hud *g_hud, g_hud_menu; /* where the plain draws to the surface at g_hud_addr go as well; NULL: nowhere */
+static uint32_t g_hud_addr;
+static UINT g_out_w, g_out_h; /* the upscaler's output: the picture's size in the window, or the frame's if larger */
+
 /* The game runs a frame or two ahead of the screen, so the scene's motion and depth are kept with the frame they
  * belong to: when a draw reads the scene target into another (the anti-aliasing resolve into the frame that will be
  * shown), both are copied off, under that target's address, for render_present to find */
@@ -1532,7 +2204,8 @@ typedef struct {
     ID3D11Texture2D *mv, *depth;
     ID3D11ShaderResourceView *mv_srv, *depth_srv;
     float jitter[2];
-    uint32_t frame;
+    uint32_t frame, nth; /* the vblank it was made in, and its number among the game's frames */
+    Hud hud;
 } Snapshot;
 static Snapshot g_snaps[4];
 static int g_snap_next;
@@ -1542,6 +2215,7 @@ static void snapshot_scene(uint32_t frame_addr) {
     for (int i = 0; i < 4 && !n; i++)
         if (g_snaps[i].addr == frame_addr) n = &g_snaps[i];
     if (!n) n = &g_snaps[g_snap_next++ % 4];
+    n->hud.on = 0;
     D3D11_TEXTURE2D_DESC md, dd;
     ID3D11Texture2D_GetDesc(g_scene->mv, &md);
     ID3D11Texture2D_GetDesc(g_scene_z->tex, &dd);
@@ -1564,7 +2238,8 @@ static void snapshot_scene(uint32_t frame_addr) {
     if (dd.Width != md.Width || dd.Height != md.Height) return; /* a depth of another size: not this scene's */
     ID3D11DeviceContext1_CopyResource(g_ctx, (ID3D11Resource *)n->mv, (ID3D11Resource *)g_scene->mv);
     ID3D11DeviceContext1_CopyResource(g_ctx, (ID3D11Resource *)n->depth, (ID3D11Resource *)g_scene_z->tex);
-    n->addr = frame_addr, n->jitter[0] = g_jitter[0], n->jitter[1] = g_jitter[1], n->frame = g_frame;
+    static uint32_t made;
+    n->addr = frame_addr, n->jitter[0] = g_jitter[0], n->jitter[1] = g_jitter[1], n->frame = g_frame, n->nth = ++made;
     static int log = -1;
     if (log < 0) log = getenv("MVLOG") != NULL;
     if (log) fprintf(stderr, "[mv] frame %u: %d scene draws, %d matched last frame's; scene %ux%u\n", g_frame, g_mv_draws,
@@ -1574,10 +2249,68 @@ static void snapshot_scene(uint32_t frame_addr) {
 }
 
 /* the motion and depth of the frame in target addr, or NULL */
-static const Snapshot *scene_of(uint32_t addr) {
+static Snapshot *scene_of(uint32_t addr) {
     for (int i = 0; i < 4; i++)
         if (g_snaps[i].addr == addr && g_snaps[i].mv) return &g_snaps[i];
     return NULL;
+}
+
+/* colours went to addr, and to the layer `into` (NULL: none). A frame's layer that missed them is of an older picture: the
+ * menus without a car use the buffers of the last scene, which showed again if it had never been (a minimised window) */
+static void hud_only(uint32_t addr, const Hud *into) {
+    Snapshot *n = scene_of(addr);
+    if (n && into != &n->hud) n->hud.on = 0;
+}
+
+static void hud_cleared(uint32_t addr) { /* what it was drawn on is gone */
+    if (g_hud && addr == g_hud_addr) g_hud->on = 0, g_hud = NULL;
+    hud_only(addr, NULL);
+}
+
+/* before a draw of s into color: the HUD it goes to as well (NULL: none). The first copies the surface as it is so far.
+ * One that reads a render target (rt_read) is made of the jittered scene, so part of the picture: the replay cameras'
+ * depth of field, a dialog's blurred backdrop. After it, or one a layer cannot hold, the next starts over */
+static Hud *hud_draw(const Surface *s, const Target *color, int mv, int rt_read) {
+    if (mv) {
+        g_hud = &g_hud_menu, g_hud->on = 0, g_hud_addr = color->addr;
+        return NULL;
+    }
+    uint32_t rgb = g_k[KM(0x0358)] & 0x00010101, sf = g_k[KM(0x0344)], df = g_k[KM(0x0348)];
+    if (!g_hud || !g_mv_on || g_supersampled || color->addr != g_hud_addr || !rgb) return NULL;
+    int blends = blend_op(g_k[KM(0x0350)]) == D3D11_BLEND_OP_ADD && (sf <= 1 || (sf >= 0x300 && sf <= 0x303)) &&
+                 (df <= 1 || df == 0x302 || df == 0x303); /* by nothing of the picture below */
+    if (rt_read || rgb != 0x00010101 || (g_k[KM(0x0304)] && !blends) || g_k[KM(0x030C)] || (g_k[KM(0x032C)] && g_k[KM(0x0364)] != 0x207) ||
+        color->w != g_present_w * s->aa_x || color->h != g_present_h * s->aa_y) {
+        g_hud->on = 0;
+        return NULL;
+    }
+    if (!g_hud->on) {
+        surf(&g_hud->clean, color->hw, color->hh, SCREEN_FORMAT(color->hdr), D3D11_BIND_RENDER_TARGET);
+        surf(&g_hud->layer, g_out_w, g_out_h, SCREEN_FORMAT(0), D3D11_BIND_RENDER_TARGET);
+        if (!g_hud->clean.rtv || !g_hud->layer.rtv) return g_hud = NULL; /* no memory: the frame as it is, this time */
+        static const float none[4] = {0, 0, 0, 1};
+        ID3D11DeviceContext1_CopyResource(g_ctx, (ID3D11Resource *)g_hud->clean.tex, (ID3D11Resource *)color->tex);
+        ID3D11DeviceContext1_ClearRenderTargetView(g_ctx, g_hud->layer.rtv, none);
+        g_hud->on = 1;
+    }
+    return g_hud;
+}
+
+/* the draw just made brought the scene into the frame in color, `unit` reading it: what comes next is the HUD (split
+ * screen's scene has no jittered draws, so no layer) */
+static void hud_frame(const Target *color, int unit, UINT indices) {
+    Snapshot *n = g_hud == &g_hud_menu ? scene_of(color->addr) : NULL;
+    if (n && g_hud->on) { /* a menu on the scene came along: again, from the scene without it */
+        surf(&n->hud.clean, color->hw, color->hh, SCREEN_FORMAT(color->hdr), D3D11_BIND_RENDER_TARGET);
+        if (n->hud.clean.rtv) {
+            ID3D11DeviceContext1_OMSetRenderTargets(g_ctx, 1, &n->hud.clean.rtv, NULL);
+            ID3D11DeviceContext1_PSSetShaderResources(g_ctx, unit, 1, &g_hud_menu.clean.srv);
+            ID3D11DeviceContext1_DrawIndexed(g_ctx, indices, 0, 0);
+            Surf layer = n->hud.layer;
+            n->hud.layer = g_hud_menu.layer, g_hud_menu.layer = layer, n->hud.on = 1;
+        }
+    }
+    g_hud = n ? &n->hud : NULL, g_hud_addr = color->addr;
 }
 
 /* ULTRAWIDE: the game draws its 2D (HUD, menus, dialogs, loading screens) in 640 columns meant for 16:9; on a wide
@@ -1692,52 +2425,83 @@ static void vertex_upload(const Draw *d, Constants *k) {
     }
 }
 
+static ID3D11ShaderResourceView *depth_bytes(const Target *z, const Surface *s);
+
+/* HDR: which of a draw's light past white is kept (psh_generate's mode). All of a race's or menu's scene is drawn on the
+ * anti-aliased surface, twice as wide, and one draw without the depth test brings it from there to the frame, with the
+ * glow. The rest is cut off at white, as on the Xbox, in what it draws and in what it reads of those surfaces: the light
+ * and shadows the scene is lit from, the glow (made from the scene, it is as strong as ever), the HUD */
+static int hdr_mode(const Draw *d, const Target *color) {
+    const Surface *s = &d->surf;
+    int mode = color->hdr && s->aa_x >= 2 ? PS_SCENE : 0;
+    for (int t = 0; t < 4 && g_hdr; t++) {
+        Target *from = d->tex[t].enabled ? texture_target(&d->tex[t]) : NULL;
+        if (!from || !from->hdr) continue;
+        if (color->hdr && s->aa_x < 2 && !g_k[KM(0x030C)] && from->w == s->width * 2) return PS_FRAME;
+        mode |= PS_READ;
+    }
+    return mode;
+}
+
 void render_draw(const Draw *d) {
     static char src[65536];
     const Surface *s = &d->surf;
     Target *color = target(s->color_addr, s->width, s->height, 0);
     Target *depth = s->zeta_addr ? target(s->zeta_addr, s->width, s->height, 1) : NULL;
     if (depth && depth->w == s->width && depth->h == s->height && (color->w > s->width || color->h > s->height)) {
-        /* D3D draws nothing when the two differ in size, and the colour target kept the size of a bigger surface that
-         * used its address before (targets only grow): it is made this surface's size again, in its slot (#26: a car's
-         * new icon came out grey, with no car). A screen drawn with the anti-aliased depth (twice as wide) is the
-         * game's own and stays as it was */
-        fprintf(stderr, "[render] target %08X made %ux%u again (it had kept %ux%u)\n", s->color_addr, s->width, s->height,
-                color->w, color->h);
-        ID3D11Texture2D *old = color->tex; /* what was drawn so far (the icon's background), its corner kept */
-        UINT old_hw = color->hw;
-        uint32_t old_w = color->w;
-        ID3D11Texture2D_AddRef(old);
-        color->w = color->h = 0;
-        color = target(s->color_addr, s->width, s->height, 0);
-        if ((uint64_t)old_hw * color->w == (uint64_t)color->hw * old_w) { /* the same host pixels per guest pixel */
-            D3D11_BOX b = {0, 0, 0, color->hw, color->hh, 1};
-            ID3D11DeviceContext1_CopySubresourceRegion(g_ctx, (ID3D11Resource *)color->tex, 0, 0, 0, 0, (ID3D11Resource *)old, 0, &b);
+        /* D3D draws nothing with a depth smaller than the colour target, which kept the size of a bigger surface that used
+         * its address before (targets only grow): one of this surface's size takes its place, and it waits (#26: a car's
+         * new icon came out grey, with no car). Split screen draws half the screen's height into the screen's own surface,
+         * then all of it, every frame. A screen drawn with the anti-aliased depth (twice as wide) is the game's own and stays */
+        Target *big = color, *own = find_target(s->color_addr, WAITING);
+        big->depth = WAITING;
+        if (own && own->w == s->width && own->h == s->height) own->depth = 0, color = own;
+        else {
+            if (own) release_target(own);
+            color = target(s->color_addr, s->width, s->height, 0);
+            fprintf(stderr, "[render] target %08X: a %ux%u one besides the %ux%u one\n", s->color_addr, s->width, s->height,
+                    big->w, big->h);
         }
-        ID3D11Texture2D_Release(old);
+        /* what was drawn so far (the icon's background), its corner */
+        float xs = (float)color->hw / color->w;
+        D3D11_VIEWPORT whole = {0, 0, big->w * xs, (float)big->hh, 0, 1};
+        D3D11_BOX corner = {0, 0, 0, color->hw, color->hh, 1};
+        if (big->hdr != color->hdr || whole.Width != (float)big->hw) blit(color->tex, &whole, big->srv, 0);
+        else ID3D11DeviceContext1_CopySubresourceRegion(g_ctx, (ID3D11Resource *)color->tex, 0, 0, 0, 0, (ID3D11Resource *)big->tex, 0, &corner);
     }
 
-    int mv = g_mv_on && !g_supersampled && depth && g_k[KM(0x030C)] && s->width / s->aa_x >= g_present_w && s->height / s->aa_y >= g_present_h;
+    /* not a view half the screen's height, split screen's: the upper one's surface ends short of the frame's size, and with
+     * the lower one's motion alone the upscalers broke the upper picture up. Without either the frame gets FSR 1 */
+    int mv = g_mv_on && !g_supersampled && depth && g_k[KM(0x030C)] && s->width / s->aa_x >= g_present_w &&
+             s->height / s->aa_y >= g_present_h && s->clip_h * 2 > g_present_h;
 
-    /* shaders */
+    /* shaders: the vertex shader is written for its attributes' formats and where they lie, so the vertices go first */
+    static Constants k;
+    vertex_upload(d, &k);
+    uint32_t vf[16] = {0}, in = d->program ? vsh_inputs(d->program, d->program_start) : VSH_FIXED_INPUTS;
+    for (int a = 0; a < 16; a++) /* only those it reads: the others' formats would make keys (not shaders) of their own */
+        if (in >> a & 1 && k.va[a][0] & 0xF0) vf[a] = k.va[a][0] | ((k.va[a][1] | k.va[a][2]) & 3 ? 0 : VF_ALIGNED);
     int wait = !forza_throwaway_view(); /* else a new shader compiles on a worker and the draw waits a frame or few */
     uint64_t vkey = d->program ? vsh_key(d->program, d->program_start) : ~0ull;
-    void **vs = keyed(0, vkey ^ (mv ? 0x4D56000000000000ull : 0)); /* "MV": the variants with motion */
+    void **vs = keyed(0, hash_bytes(vf, sizeof vf, vkey) ^ (mv ? 0x4D56000000000000ull : 0)); /* "MV": with motion */
     if (!*vs) {
-        if (d->program) vsh_generate(d->program, d->program_start, src, sizeof src, mv);
-        else vsh_fixed(src, sizeof src, mv);
+        if (d->program) vsh_generate(d->program, d->program_start, vf, src, sizeof src, mv);
+        else vsh_fixed(vf, src, sizeof src, mv);
         *vs = shader(src, 0, wait);
+        warm_keep_vs(d, vf, mv, src);
     } else if (IS_PENDING(*vs)) *vs = finished(*vs, wait);
-    void **ps = keyed(1, psh_key(g_k) ^ (mv ? 0x4D56000000000000ull : 0));
+    int hdr = hdr_mode(d, color), mode = (mv ? PS_MOTION : 0) | hdr;
+    void **ps = keyed(1, psh_key(g_k) ^ (mv ? 0x4D56000000000000ull : 0) ^ hdr * 0x48440000ull);
     if (!*ps) {
-        psh_generate(g_k, src, sizeof src, mv);
+        psh_generate(g_k, src, sizeof src, mode);
         *ps = shader(src, 1, wait);
+        warm_keep_ps(g_k, mode, src);
     } else if (IS_PENDING(*ps)) *ps = finished(*ps, wait);
     if (IS_PENDING(*vs) || IS_PENDING(*ps)) return;
     color->sw = s->width, color->sh = s->height, color->mem_valid = color->rewritten = 0; /* its picture is on the host again */
+    if (depth && g_k[KM(0x030C)] && g_k[KM(0x035C)]) depth->rewritten = 0; /* the depth test and its writing are on */
 
     /* constants */
-    static Constants k;
     memcpy(k.c, d->constants, sizeof k.c);
     uint32_t clip_max = g_k[KM(0x0398)];
     float zmax;
@@ -1765,13 +2529,22 @@ void render_draw(const Draw *d) {
     ID3D11SamplerState *smp[4];
     int rt_read = 0; /* a unit samples a render target */
     for (int t = 0; t < 4; t++) {
-        float sc[2] = {1, 1};
-        srv[t] = d->tex[t].enabled ? texture(&d->tex[t], sc, s->ui_w != 0) : g_dummy_srv;
-        if (d->tex[t].enabled && texture_target(&d->tex[t])) rt_read = 1;
-        smp[t] = sampler(&d->tex[t]);
+        float sc[2] = {1, 1}, u = s->ui_w ? 0 : -1, p[4];
+        TexDesc tx = d->tex[t];
+        for (uint32_t i = 0; s->ui_w && tx.enabled && d->nindices <= 6 && i < d->nindices; i++)
+            pgraph_attr(d, d->indices[i], 9 + t, p), u = p[0] > u ? p[0] : u;
+        if (tx.enabled && depth && !depth->rewritten && tx.addr == s->zeta_addr && ((tx.format >> 8) & 0xFF) == 0x12) {
+            /* its own depth buffer, read as a colour (LIN_A8R8G8B8): the depth of field's focus. Before texture(), which
+             * may know a colour target here: a dialog's backdrop uses the depth buffer's memory */
+            srv[t] = depth_bytes(depth, s), sc[0] = 1.0f / s->width, sc[1] = 1.0f / s->height;
+            tx.filter = (tx.filter & ~0x0FFF0000u) | 0x01010000; /* nearest: the bytes of one number do not blend */
+        } else srv[t] = tx.enabled ? texture(&tx, t, sc, u) : g_dummy_srv;
+        if (tx.enabled && texture_target(&tx)) rt_read = 1;
+        smp[t] = sampler(&tx);
         k.texscale[t][0] = sc[0];
         k.texscale[t][1] = sc[1];
         k.texscale[t][2] = (float)RENDER_SCALE; /* host texels a guest texel of a rendered texture spans (shadow maps) */
+        k.texscale[t][3] = (float)g_shadows; /* above 0: shadow maps get SHADOW QUALITY's smooth edge */
     }
     int all;
     float sw = s->ui_w ? 640 : color->w / (float)s->aa_x; /* the screen's width in the draw's (non-AA) pixels */
@@ -1779,16 +2552,18 @@ void render_draw(const Draw *d) {
     float side = k.ui[0] != 1 ? hud_side(d, all, sw) : 0.5f;
     k.ui[1] = side * sw; /* squeezed about the screen's middle, or the HUD's side */
     k.ui[2] = (float)all;
+    k.ui[3] = s->aa_x < 2;
     if (all) k.surf[0] = sw; /* positions over the screen's viewport (below) */
-    vertex_upload(d, &k);
-    for (int t = 0; t < 4 && g_mv_on && g_scene && color != g_scene; t++)
-        if (srv[t] == g_scene->srv) { /* the scene, resolved into a frame: its motion goes with that frame */
-            snapshot_scene(color->addr);
+    int scene = -1; /* the unit that reads the scene, of a draw into a frame */
+    for (int t = 0; t < 4 && g_mv_on && g_scene && color != g_scene && color->screen; t++)
+        if (srv[t] == g_scene->srv) { /* the scene, resolved into a frame: its motion goes with that frame (a dialog's
+                                       * blurred backdrop reads it before, into a surface never shown) */
+            snapshot_scene(color->addr), scene = t;
             break;
         }
     for (int t = 0; t < 4; t++) /* a target cannot be bound for reading and writing at once: a colour target is read
                                  * from a copy (the paint jobs draw over what they read, #28), a depth one not at all */
-        if (srv[t] == color->srv) srv[t] = target_copy(color);
+        if (srv[t] == color->srv) srv[t] = target_copy(color, color->w, color->h, t);
         else if (depth && srv[t] == depth->srv) {
             static int warned;
             if (!warned++) fprintf(stderr, "[render] draw samples its own render target; unit unbound\n");
@@ -1816,6 +2591,9 @@ void render_draw(const Draw *d) {
         g_scene = color, g_scene_z = depth;
     }
 
+    Hud *hud = hud_draw(s, color, mv, rt_read);
+    if (g_k[KM(0x0358)] & 0x00010101) hud_only(color->addr, hud);
+
     /* geometry */
     UINT ioff = ring_put(&g_iring, D3D11_BIND_INDEX_BUFFER, d->indices, d->nindices * 4, 4);
 
@@ -1830,7 +2608,7 @@ void render_draw(const Draw *d) {
     if (k.ui[0] != 1) sx0 = cx + (sx0 - cx) * k.ui[0], sx1 = cx + (sx1 - cx) * k.ui[0];
     D3D11_RECT sc = {(LONG)sx0, (LONG)(s->clip_y * s->aa_y * RENDER_SCALE), (LONG)sx1, (LONG)(s->height * RENDER_SCALE)};
     ID3D11DeviceContext1_RSSetScissorRects(g_ctx, 1, &sc);
-    apply_states(mv);
+    apply_states(mv, 0);
     ID3D11DeviceContext1_IASetInputLayout(g_ctx, NULL); /* the vertex shader reads g_vring */
     ID3D11DeviceContext1_VSSetShaderResources(g_ctx, 0, 1, &g_vring.srv);
     ID3D11DeviceContext1_IASetIndexBuffer(g_ctx, g_iring.buf, DXGI_FORMAT_R32_UINT, ioff);
@@ -1844,6 +2622,18 @@ void render_draw(const Draw *d) {
     ID3D11DeviceContext1_PSSetShaderResources(g_ctx, 0, 4, srv);
     ID3D11DeviceContext1_PSSetSamplers(g_ctx, 0, 4, smp);
     ID3D11DeviceContext1_DrawIndexed(g_ctx, d->nindices, 0, 0);
+    if (scene >= 0 && d->nindices == 3 && !g_k[KM(0x0304)] && !g_k[KM(0x030C)] && s->width == color->w && s->height == color->h)
+        hud_frame(color, scene, d->nindices); /* one triangle over all of the frame */
+    else if (hud) { /* the same into the layer, by its size */
+        float kx = (float)hud->layer.w / color->hw, ky = (float)hud->layer.h / color->hh;
+        vp.Width *= kx, vp.Height *= ky;
+        sc = (D3D11_RECT){(LONG)roundf(sc.left * kx), (LONG)roundf(sc.top * ky), (LONG)roundf(sc.right * kx), (LONG)roundf(sc.bottom * ky)};
+        ID3D11DeviceContext1_OMSetRenderTargets(g_ctx, 1, &hud->layer.rtv, NULL);
+        ID3D11DeviceContext1_RSSetViewports(g_ctx, 1, &vp);
+        ID3D11DeviceContext1_RSSetScissorRects(g_ctx, 1, &sc);
+        apply_states(0, 1);
+        ID3D11DeviceContext1_DrawIndexed(g_ctx, d->nindices, 0, 0);
+    }
     /* unbind so the next draw may render into a target this one sampled */
     ID3D11ShaderResourceView *none[4] = {0};
     ID3D11DeviceContext1_PSSetShaderResources(g_ctx, 0, 4, none);
@@ -1981,13 +2771,19 @@ draw:;
  * does creating build/targets.now, any time) */
 static void screenshot(ID3D11Texture2D *tex, const char *path) {
     D3D11_TEXTURE2D_DESC td;
+    if (!(tex = in_8bit(tex))) return;
     ID3D11Texture2D_GetDesc(tex, &td);
     td.Usage = D3D11_USAGE_STAGING;
     td.BindFlags = 0;
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    td.MiscFlags = 0; /* the upscaler's output is shared with D3D12, which a staging copy cannot be */
     ID3D11Texture2D *staging;
-    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &staging))) return;
+    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &staging))) {
+        ID3D11Texture2D_Release(tex);
+        return;
+    }
     ID3D11DeviceContext1_CopyResource(g_ctx, (ID3D11Resource *)staging, (ID3D11Resource *)tex);
+    ID3D11Texture2D_Release(tex);
     D3D11_MAPPED_SUBRESOURCE m;
     FILE *f = fopen(path, "wb");
     if (f && SUCCEEDED(ID3D11DeviceContext1_Map(g_ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &m))) {
@@ -2015,12 +2811,13 @@ static ID3D11PixelShader *pixel_shader(const char *src) {
 }
 
 /* draw a triangle covering `vp` of `rtv` (uv 0..1 across it) with pixel shader `ps` reading `src`; `cb` (16 floats)
- * goes to b0; `over`: 1 blend premultiplied alpha over what is there, 2 keep the brighter of the two (each channel) */
+ * goes to b0; `over`: 1 blend premultiplied alpha over what is there, 2 keep the brighter of the two (each channel),
+ * 3 a HUD's layer (Hud) */
 static void pass(ID3D11RenderTargetView *rtv, const D3D11_VIEWPORT *vp, ID3D11PixelShader *ps,
                  ID3D11ShaderResourceView *src, const float *cb, int over) {
     static ID3D11VertexShader *vs;
     static ID3D11SamplerState *smp;
-    static ID3D11BlendState *premul, *lighten;
+    static ID3D11BlendState *premul, *lighten, *layer;
     static ID3D11Buffer *cbuf;
     static UINT cbuf_size;
     if (!vs) {
@@ -2042,13 +2839,17 @@ static void pass(ID3D11RenderTargetView *rtv, const D3D11_VIEWPORT *vp, ID3D11Pi
                                                             D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX,
                                                             D3D11_COLOR_WRITE_ENABLE_ALL};
         ID3D11Device_CreateBlendState(g_dev, &d, &lighten);
+        d.RenderTarget[0] = (D3D11_RENDER_TARGET_BLEND_DESC){TRUE, D3D11_BLEND_ONE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_OP_ADD,
+                                                            D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+                                                            D3D11_COLOR_WRITE_ENABLE_ALL};
+        ID3D11Device_CreateBlendState(g_dev, &d, &layer);
     }
     if (cb) {
         upload(&cbuf, &cbuf_size, D3D11_BIND_CONSTANT_BUFFER, cb, 16 * sizeof(float));
         ID3D11DeviceContext1_PSSetConstantBuffers(g_ctx, 0, 1, &cbuf);
     }
     ID3D11DeviceContext1_OMSetRenderTargets(g_ctx, 1, &rtv, NULL);
-    ID3D11DeviceContext1_OMSetBlendState(g_ctx, over == 2 ? lighten : over ? premul : NULL, NULL, 0xFFFFFFFF);
+    ID3D11DeviceContext1_OMSetBlendState(g_ctx, over == 3 ? layer : over == 2 ? lighten : over ? premul : NULL, NULL, 0xFFFFFFFF);
     ID3D11DeviceContext1_OMSetDepthStencilState(g_ctx, NULL, 0);
     ID3D11DeviceContext1_RSSetState(g_ctx, NULL);
     ID3D11DeviceContext1_RSSetViewports(g_ctx, 1, vp);
@@ -2077,19 +2878,22 @@ static void blit(ID3D11Texture2D *dst, const D3D11_VIEWPORT *vp, ID3D11ShaderRes
 
 /* the frame `src` (sw x sh) shrunk into `vp` of `dst`, each pixel the average of the frame's pixels under it (an n x n
  * grid of bilinear taps over its footprint, n the frame's pixels it spans): blit's one tap used 4 of the 9 pixels
- * behind each at render scale 4 and threw the rest of the supersampling away. Not shrinking: blit's one tap. */
-static void downsample(ID3D11Texture2D *dst, const D3D11_VIEWPORT *vp, ID3D11ShaderResourceView *src, UINT sw, UINT sh) {
+ * behind each at render scale 4 and threw the rest of the supersampling away. Not shrinking: blit's one tap.
+ * linear: src is linear light (an upscaler's, in HDR), dst gets it as displayed; over: as in pass() */
+static void downsample(ID3D11Texture2D *dst, const D3D11_VIEWPORT *vp, ID3D11ShaderResourceView *src, UINT sw, UINT sh, int linear,
+                       int over) {
     static ID3D11PixelShader *ps;
     if (!ps)
-        ps = pixel_shader("Texture2D t : register(t0); SamplerState s : register(s0); cbuffer c : register(b0) { float4 size; };"
+        ps = pixel_shader("Texture2D t : register(t0); SamplerState s : register(s0); cbuffer c : register(b0) { float4 size; float4 lin; };"
                           " float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {"
                           " int2 n = clamp((int2)ceil(size.xy / size.zw - 0.01), 1, 8); float2 step = 1 / (size.zw * n);"
                           " float4 sum = 0; [loop] for (int y = 0; y < n.y; y++) [loop] for (int x = 0; x < n.x; x++)"
-                          " sum += t.SampleLevel(s, uv + (float2(x, y) + 0.5 - n * 0.5) * step, 0); return sum / (n.x * n.y); }");
-    float cb[16] = {(float)sw, (float)sh, vp->Width, vp->Height};
+                          " sum += t.SampleLevel(s, uv + (float2(x, y) + 0.5 - n * 0.5) * step, 0); sum /= n.x * n.y;"
+                          " return lin.x > 0 ? float4(pow(max(sum.rgb, 0), 1 / 2.2), sum.a) : sum; }");
+    float cb[16] = {(float)sw, (float)sh, vp->Width, vp->Height, (float)linear};
     ID3D11RenderTargetView *rtv;
     if (FAILED(ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)dst, NULL, &rtv))) return;
-    pass(rtv, vp, ps, src, cb, 0);
+    pass(rtv, vp, ps, src, cb, over);
     ID3D11RenderTargetView_Release(rtv);
 }
 
@@ -2100,39 +2904,29 @@ static int g_fsr; /* UPSCALING, below */
 /* up12.cpp: DLSS (2) or FSR 3 (3) on the frame, its depth and motion; a view of the result, or NULL */
 ID3D11ShaderResourceView *upscale_run(int which, ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *color,
                                       ID3D11Texture2D *depth, ID3D11Texture2D *motion, unsigned iw, unsigned ih,
-                                      unsigned ow, unsigned oh, float jx, float jy, int reset, float ms);
+                                      unsigned ow, unsigned oh, float jx, float jy, int reset, float ms, int hdr);
 /* up12.cpp: the D3D12 device and the upscaler's library started on a thread of their own (they took ~2 s), and
  * whether that is still going */
 void upscale_warm(int which, ID3D11Device *dev, ID3D11DeviceContext *ctx);
 int upscale_warming(void);
 
-typedef struct {
-    ID3D11Texture2D *tex;
-    ID3D11RenderTargetView *rtv;
-    ID3D11ShaderResourceView *srv;
-    ID3D11UnorderedAccessView *uav;
-    UINT w, h;
-} Surf;
-
-static void surf(Surf *s, UINT w, UINT h, DXGI_FORMAT f, UINT bind) {
-    if (s->tex && s->w == w && s->h == h) return;
-    if (s->rtv) ID3D11RenderTargetView_Release(s->rtv);
-    if (s->srv) ID3D11ShaderResourceView_Release(s->srv);
-    if (s->uav) ID3D11UnorderedAccessView_Release(s->uav);
-    if (s->tex) ID3D11Texture2D_Release(s->tex);
-    memset(s, 0, sizeof *s);
-    D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, f, {1, 0}, D3D11_USAGE_DEFAULT, bind | D3D11_BIND_SHADER_RESOURCE, 0, 0};
-    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &s->tex))) return;
-    ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)s->tex, NULL, &s->srv);
-    if (bind & D3D11_BIND_RENDER_TARGET) ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)s->tex, NULL, &s->rtv);
-    if (bind & D3D11_BIND_UNORDERED_ACCESS)
-        ID3D11Device_CreateUnorderedAccessView(g_dev, (ID3D11Resource *)s->tex, NULL, &s->uav);
-    s->w = w, s->h = h;
+/* depth surface z of s as the game reads its memory (24-bit depth over 8-bit stencil) as A8R8G8B8, at the screen's own
+ * size, for the depth of field (#43) */
+static ID3D11ShaderResourceView *depth_bytes(const Target *z, const Surface *s) {
+    static ID3D11PixelShader *ps;
+    static Surf out;
+    if (!ps)
+        ps = pixel_shader("Texture2D t : register(t0); cbuffer c : register(b0) { float4 a; };"
+                          " float4 main(float4 pos : SV_Position) : SV_Target {"
+                          " uint z = (uint)round(t.Load(int3(pos.xy * a.xy, 0)).r * 16777215.0);"
+                          " return float4((z >> 8) & 255, z & 255, 0, z >> 16) / 255.0; }");
+    surf(&out, s->width / s->aa_x, s->height / s->aa_y, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    if (!out.rtv) return g_dummy_srv;
+    D3D11_VIEWPORT vp = {0, 0, (float)out.w, (float)out.h, 0, 1};
+    float cb[16] = {(float)z->hw * s->width / z->w / out.w, (float)z->hh * s->height / z->h / out.h};
+    pass(out.rtv, &vp, ps, z->srv, cb, 0);
+    return out.srv;
 }
-
-static void pass(ID3D11RenderTargetView *rtv, const D3D11_VIEWPORT *vp, ID3D11PixelShader *ps,
-                 ID3D11ShaderResourceView *src, const float *cb, int over);
-static void blit(ID3D11Texture2D *dst, const D3D11_VIEWPORT *vp, ID3D11ShaderResourceView *src, int over);
 
 /* MENU SIDES (ULTRAWIDE): a 2D screen's sides, which it leaves black (its 640 columns go into the middle 16:9), filled
  * from its own picture: the middle shrunk to an eighth (a 4x4 grid of bilinear taps each) and blurred there (9 taps
@@ -2182,62 +2976,86 @@ static void menu_sides(ID3D11Texture2D *frame, ID3D11ShaderResourceView *frame_s
 }
 
 /* the frame `composed` (w x h) rebuilt by DLSS or FSR 3 from its scene's motion and depth (snap) into `back`'s
- * rectangle vp; 0 when it cannot (the caller scales it as before). Never smaller than the input: a frame larger than
- * the window is anti-aliased at its own size and then shrunk (twice the window or more: only shrunk, render_present).
+ * rectangle vp, its HUD (Hud) laid over the result; 0 when it cannot (the caller scales it as before). Never smaller
+ * than the input: a frame larger than the window is anti-aliased at its own size and then shrunk (twice the window or
+ * more: only shrunk, render_present).
  * Once per game frame; a frame shown again reuses it. */
 /* the scene's motion and depth at the frame's size w x h (the scene is drawn at twice the width, for the game's
  * anti-aliasing): the nearest sample, by position; for the upscalers */
 static Surf g_in_mv, g_in_z;
 static const Snapshot *g_in_of;
 static uint32_t g_in_frame;
-static int frame_inputs(const Snapshot *snap, UINT w, UINT h) {
+static int frame_inputs(const Snapshot *snap, UINT w, UINT h, uint32_t steps) { /* steps: game frames since the last one shown */
     if (g_in_of == snap && g_in_frame == snap->frame && g_in_mv.w == w && g_in_mv.h == h) return 1;
     surf(&g_in_mv, w, h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_RENDER_TARGET);
     surf(&g_in_z, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_RENDER_TARGET);
     if (!g_in_mv.rtv || !g_in_z.rtv) return 0;
     static ID3D11PixelShader *take;
     if (!take)
-        take = pixel_shader("Texture2D t : register(t0);"
+        take = pixel_shader("Texture2D t : register(t0); cbuffer c : register(b0) { float4 a; };"
                             " float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {"
-                            " uint sw, sh; t.GetDimensions(sw, sh); return t.Load(int3(uv * float2(sw, sh), 0)); }");
+                            " uint sw, sh; t.GetDimensions(sw, sh); float4 v = t.Load(int3(uv * float2(sw, sh), 0));"
+                            " return a.y > 0 ? saturate(a.z / (a.z - a.y) * (1 - a.y / max(v.x * a.z, a.y))) : a.x * v; }");
     D3D11_VIEWPORT ivp = {0, 0, (float)w, (float)h, 0, 1};
-    pass(g_in_mv.rtv, &ivp, take, snap->mv_srv, NULL, 0);
-    pass(g_in_z.rtv, &ivp, take, snap->depth_srv, NULL, 0);
+    float motion[16] = {(float)steps}, depth[16] = {1}, v[3];
+    /* a race's depth is the distance over the far plane's (w-buffered); FSR 3 reads depth as a projection writes it */
+    if (g_fsr == 3 && g_wbuf && forza_view(v)) depth[1] = v[1], depth[2] = v[2];
+    pass(g_in_mv.rtv, &ivp, take, snap->mv_srv, motion, 0);
+    pass(g_in_z.rtv, &ivp, take, snap->depth_srv, depth, 0);
     g_in_of = snap, g_in_frame = snap->frame;
     return 1;
 }
 
-static int temporal(ID3D11Texture2D *back, const D3D11_VIEWPORT *vp, ID3D11Texture2D *composed, UINT w, UINT h,
-                    const Snapshot *snap) {
+static int temporal(ID3D11Texture2D *back, const D3D11_VIEWPORT *vp, ID3D11Texture2D *composed,
+                    ID3D11ShaderResourceView *composed_srv, UINT w, UINT h, const Snapshot *snap, int hdr) {
     static ID3D11ShaderResourceView *out;
-    static uint32_t last = ~0u, last_addr;
-    static int failed;
-    UINT ow = (UINT)vp->Width, oh = (UINT)vp->Height;
-    if (ow < w || oh < h) ow = w, oh = h;
+    static uint32_t last = ~0u, last_addr, last_nth;
+    static int failed, out_hdr, out_over; /* as `out` was made, should HDR be switched while a frame is shown again */
+    UINT ow = g_out_w, oh = g_out_h;
     if (upscale_warming()) return 0; /* still starting: this frame the plain way */
+    const Hud *hud = &snap->hud;
+    int over = hud->on && hud->clean.w == w && hud->clean.h == h && hud->clean.f == SCREEN_FORMAT(hdr);
+    ID3D11Texture2D *whole = composed;
+    if (over) composed = hud->clean.tex, composed_srv = hud->clean.srv;
     if (snap->frame != last || snap->addr != last_addr || !out) {
-        if (!frame_inputs(snap, w, h)) return 0;
-        int reset = last == ~0u || snap->frame - last > 4; /* no history: a cut, or the first frame */
+        int reset = last == ~0u || snap->frame - last > (uint32_t)g_vblank_hz / 15; /* no history: a cut, or the first frame */
+        /* a frame the card had no time for was never here, and the motion is from one game frame to the next: as if even */
+        if (!frame_inputs(snap, w, h, reset ? 1 : snap->nth - last_nth)) return 0;
+        if (hdr) { /* both take colours past white as linear light only */
+            static Surf lin;
+            static ID3D11PixelShader *ps;
+            if (!ps)
+                ps = pixel_shader("Texture2D t : register(t0); float4 main(float4 pos : SV_Position) : SV_Target {"
+                                  " return float4(pow(max(t.Load(int3(pos.xy, 0)).rgb, 0), 2.2), 1); }");
+            surf(&lin, w, h, SCREEN_FORMAT(1), D3D11_BIND_RENDER_TARGET);
+            if (!lin.rtv) return 0;
+            pass(lin.rtv, &(D3D11_VIEWPORT){0, 0, (float)w, (float)h, 0, 1}, ps, composed_srv, NULL, 0);
+            composed = lin.tex;
+        }
         out = upscale_run(g_fsr, g_dev, (ID3D11DeviceContext *)g_ctx, composed, g_in_z.tex, g_in_mv.tex, w, h, ow, oh, snap->jitter[0],
-                          snap->jitter[1], reset, 1000.0f / 60);
+                          snap->jitter[1], reset, 1000.0f / 60, hdr);
         if (!out) {
             if (!failed++) fprintf(stderr, "[render] temporal upscaling cannot run: FSR 1 instead, without jitter\n");
             render_fsr(1);
             return 0;
         }
-        last = snap->frame, last_addr = snap->addr;
-        if (DeleteFileA("build/up.now")) { /* creating build/up.now saves the upscaler's input and output (build/up_*.bmp) */
+        last = snap->frame, last_addr = snap->addr, last_nth = snap->nth, out_hdr = hdr, out_over = over;
+        if (DeleteFileA("build/up.now")) { /* creating build/up.now saves the upscaler's input and output (build/up_*.bmp),
+                                               * the HUD's layer and the frame with both */
             ID3D11Resource *o;
             ID3D11ShaderResourceView_GetResource(out, &o);
-            screenshot(composed, "build/up_color.bmp"), screenshot((ID3D11Texture2D *)o, "build/up_out.bmp");
+            screenshot(over ? hud->clean.tex : whole, "build/up_color.bmp"), screenshot((ID3D11Texture2D *)o, "build/up_out.bmp");
+            if (over) screenshot(whole, "build/up_frame.bmp"), screenshot(hud->layer.tex, "build/up_hud.bmp");
             ID3D11Resource_Release(o);
         }
     }
-    downsample(back, vp, out, ow, oh);
+    downsample(back, vp, out, ow, oh, out_hdr, 0);
+    if (out_over) downsample(back, vp, hud->layer.srv, hud->layer.w, hud->layer.h, 0, 3);
     return 1;
 }
 
-/* AMD FidelityFX Super Resolution 1 (MIT), as its ffx_fsr1.h does it: EASU, an edge-adaptive Lanczos-like upscale
+/* AMD FidelityFX Super Resolution 1 (Copyright (c) 2021 Advanced Micro Devices, Inc.; MIT: third_party/fsr1-LICENSE.txt),
+ * as its ffx_fsr1.h does it: EASU, an edge-adaptive Lanczos-like upscale
  * over 12 taps, then RCAS, a contrast-adaptive sharpen, both in the frame's gamma space. Loads instead of gathers;
  * b0 = {input w, h, output w, h, output origin x, y, sharpness (2^-stops)}. */
 static const char g_easu[] =
@@ -2296,30 +3114,19 @@ static const char g_rcas[] =
     "  return float4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1); }\n";
 
 /* draw `src` (w x h) upscaled over its rectangle `vp` of `dst` with FSR 1 */
-static void fsr(ID3D11Texture2D *dst, const D3D11_VIEWPORT *vp, ID3D11ShaderResourceView *src, UINT w, UINT h) {
-    static ID3D11PixelShader *easu, *rcas;
-    static ID3D11Texture2D *mid;
-    static ID3D11ShaderResourceView *mid_srv;
-    static ID3D11RenderTargetView *mid_rtv;
-    static UINT mw, mh;
+static void fsr(ID3D11Texture2D *dst, const D3D11_VIEWPORT *vp, ID3D11ShaderResourceView *src, UINT w, UINT h, int hdr) {
+    static ID3D11PixelShader *easu, *rcas; /* past white (hdr) RCAS leaves a pixel as it is: no lobe fits below 1 */
+    static Surf mid;
     UINT ow = (UINT)vp->Width, oh = (UINT)vp->Height;
     if (!easu) easu = pixel_shader(g_easu), rcas = pixel_shader(g_rcas);
-    if (!mid || mw != ow || mh != oh) { /* EASU's output, the picture's size */
-        if (mid) ID3D11RenderTargetView_Release(mid_rtv), ID3D11ShaderResourceView_Release(mid_srv), ID3D11Texture2D_Release(mid);
-        D3D11_TEXTURE2D_DESC td = {ow, oh, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
-                                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
-        if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &mid)) ||
-            FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)mid, NULL, &mid_srv)) ||
-            FAILED(ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)mid, NULL, &mid_rtv)))
-            fail("FSR target", 0);
-        mw = ow, mh = oh;
-    }
+    surf(&mid, ow, oh, SCREEN_FORMAT(hdr), D3D11_BIND_RENDER_TARGET); /* EASU's output, the picture's size */
+    if (!mid.rtv || !mid.srv) fail("FSR target", 0);
     float cb[16] = {(float)w, (float)h, (float)ow, (float)oh, vp->TopLeftX, vp->TopLeftY, 0.87f /* 0.2 stops */};
     D3D11_VIEWPORT whole = {0, 0, (float)ow, (float)oh, 0, 1};
-    pass(mid_rtv, &whole, easu, src, cb, 0);
+    pass(mid.rtv, &whole, easu, src, cb, 0);
     ID3D11RenderTargetView *rtv;
     if (FAILED(ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)dst, NULL, &rtv))) return;
-    pass(rtv, vp, rcas, mid_srv, cb, 0);
+    pass(rtv, vp, rcas, mid.srv, cb, 0);
     ID3D11RenderTargetView_Release(rtv);
 }
 
@@ -2329,6 +3136,10 @@ static void render_fsr_(int mode) {
     g_fsr = mode;
     g_jitter_on = mode >= 2;
     render_motion(mode >= 2);
+    for (int i = 0; i < 5 && g_dev && mode < 2; i++) { /* the HUD's layers, up to 672 MB: 0 x 0 frees */
+        Hud *h = i < 4 ? &g_snaps[i].hud : &g_hud_menu;
+        h->on = 0, surf(&h->clean, 0, 0, 0, 0), surf(&h->layer, 0, 0, 0, 0);
+    }
     if (g_dev) upscale_warm(mode, g_dev, (ID3D11DeviceContext *)g_ctx); /* chosen in the settings: started now */
 }
 void render_fsr(int mode) { /* other threads' way in: with the GPU lock */
@@ -2339,34 +3150,48 @@ void render_fsr(int mode) { /* other threads' way in: with the GPU lock */
 
 /* the name and version in the bottom-right corner of the window, white over a soft shadow, drawn with GDI into a
  * texture whenever the window's height changes */
-static void version_text(ID3D11Texture2D *back, UINT sw, UINT sh) {
-    static ID3D11ShaderResourceView *srv;
-    static UINT for_h, tw, th;
-    static const char text[] = RECOMP_NAME " v" RECOMP_VERSION;
-    if (!srv || for_h != sh) {
-        if (srv) ID3D11ShaderResourceView_Release(srv), srv = NULL;
-        for_h = sh;
+/* a line of text in the bottom-right corner (white, a shadow, 80% opaque), row 0 the lowest; made again when its text
+ * or the window's height changes */
+typedef struct {
+    ID3D11ShaderResourceView *srv;
+    UINT for_h, tw, th;
+    char text[128];
+} Label;
+
+static void label(Label *l, const char *text, ID3D11Texture2D *back, UINT sw, UINT sh, int row) {
+    if (!l->srv || l->for_h != sh || strcmp(l->text, text)) {
+        if (l->srv) ID3D11ShaderResourceView_Release(l->srv), l->srv = NULL;
+        l->for_h = sh;
+        snprintf(l->text, sizeof l->text, "%s", text);
+        UINT tw, th;
         int px = sh / 60 < 12 ? 12 : sh / 60;
         HDC dc = CreateCompatibleDC(NULL);
         HFONT font = CreateFontA(-px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI");
         HGDIOBJ old_font = SelectObject(dc, font);
         SIZE sz;
         GetTextExtentPoint32A(dc, text, (int)strlen(text), &sz);
-        tw = sz.cx + 2, th = sz.cy + 2;
-        BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), (LONG)tw, -(LONG)th, 1, 32, BI_RGB}};
+        /* drawn wider than measured, then cut where the ink ends: under Proton, Segoe UI's stand-in came out wider than
+         * it measured and lost its last letter ("v0.3.") */
+        UINT bw = sz.cx * 3 / 2 + px + 2, ink = 0;
+        th = sz.cy + 2;
+        BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), (LONG)bw, -(LONG)th, 1, 32, BI_RGB}};
         uint32_t *bits;
         HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
         HGDIOBJ old_bm = SelectObject(dc, bm);
-        memset(bits, 0, tw * th * 4);
+        memset(bits, 0, bw * th * 4);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 255, 255));
         TextOutA(dc, 0, 0, text, (int)strlen(text)); /* coverage only: GDI leaves alpha alone */
         GdiFlush();
+        for (UINT y = 0; y < th - 2; y++)
+            for (UINT x = ink; x < bw - 2; x++)
+                if (bits[y * bw + x] & 0xFF) ink = x + 1;
+        tw = (ink ? ink : (UINT)sz.cx) + 2;
         uint32_t *px_out = malloc(tw * th * 4);
         for (UINT y = 0; y < th; y++)
             for (UINT x = 0; x < tw; x++) { /* the text at (0,0), its shadow at (1,1), premultiplied, 80% opaque */
-                float t = x < tw - 2 && y < th - 2 ? (bits[y * tw + x] & 0xFF) / 255.0f : 0;
-                float sh_ = x && y ? (bits[(y - 1) * tw + x - 1] & 0xFF) / 255.0f * 0.7f : 0;
+                float t = x < tw - 2 && y < th - 2 ? (bits[y * bw + x] & 0xFF) / 255.0f : 0;
+                float sh_ = x && y ? (bits[(y - 1) * bw + x - 1] & 0xFF) / 255.0f * 0.7f : 0;
                 float a = (t + sh_ * (1 - t)) * 0.8f, c = t * 0.8f;
                 uint32_t ca = (uint32_t)(a * 255 + 0.5f), cc = (uint32_t)(c * 255 + 0.5f);
                 px_out[y * tw + x] = ca << 24 | cc << 16 | cc << 8 | cc;
@@ -2378,12 +3203,79 @@ static void version_text(ID3D11Texture2D *back, UINT sw, UINT sh) {
         D3D11_SUBRESOURCE_DATA init = {px_out, tw * 4, 0};
         ID3D11Texture2D *t;
         if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_dev, &td, &init, &t)))
-            ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)t, NULL, &srv), ID3D11Texture2D_Release(t);
+            ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)t, NULL, &l->srv), ID3D11Texture2D_Release(t);
         free(px_out);
+        l->tw = tw, l->th = th;
     }
-    float margin = (float)(th / 2);
-    D3D11_VIEWPORT vp = {sw - tw - margin, sh - th - margin / 2, (float)tw, (float)th, 0, 1};
-    if (srv) blit(back, &vp, srv, 1);
+    float margin = (float)(l->th / 2);
+    D3D11_VIEWPORT vp = {(float)sw - l->tw - margin, (float)sh - (float)l->th * (row + 1) - margin / 2, (float)l->tw,
+                         (float)l->th, 0, 1}; /* in float: a window narrower than the text clips it, not wraps */
+    if (l->srv) blit(back, &vp, l->srv, 1);
+}
+
+/* the name and version; above them, what there is of: how far the shader warm-up has got, Photo Mode's keys, a picture
+ * saved, a steering wheel to set up */
+static void version_text(ID3D11Texture2D *back, UINT sw, UINT sh) {
+    static Label version, line[5];
+    char t[5][128] = {""};
+    if (g_warm_busy) snprintf(t[0], sizeof t[0], "Preparing graphics: %ld of %ld", g_warm_done, g_warm_total);
+    input_photo_text(0, t[1], sizeof t[1]), input_photo_text(1, t[2], sizeof t[2]);
+    snprintf(t[3], sizeof t[3], "%s", photo_note());
+    wheel_hint(t[4], sizeof t[4]);
+    label(&version, RECOMP_NAME " v" RECOMP_VERSION, back, sw, sh, 0);
+    for (int i = 0, row = 1; i < 5; i++)
+        if (t[i][0]) label(&line[i], t[i], back, sw, sh, row++);
+}
+
+/* A picture asked for (photo_take): the frame before our own text goes on it. One drawn at twice the window's size or
+ * more is kept at half its own (3840x2160 of 7680x4320), four pixels to one, else it is what the window shows. The GPU
+ * copies it, a later present finds the copy ready and photo.c's thread writes it from there: nothing here waits. */
+static void photo_frame(ID3D11Texture2D *back, const D3D11_VIEWPORT *vp, ID3D11ShaderResourceView *frame, UINT w, UINT h) {
+    static struct {
+        ID3D11Texture2D *copy;
+        int mapped;
+        Photo photo;
+    } g[4], *free_one; /* pictures on their way: one pressed while all are is dropped */
+    free_one = NULL;
+    for (int i = 0; i < 4; i++) {
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (g[i].copy && !g[i].mapped) {
+            HRESULT hr = ID3D11DeviceContext1_Map(g_ctx, (ID3D11Resource *)g[i].copy, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+            if (SUCCEEDED(hr)) g[i].mapped = 1, g[i].photo.px = m.pData, g[i].photo.pitch = m.RowPitch, photo_save(&g[i].photo);
+            else if (hr != DXGI_ERROR_WAS_STILL_DRAWING) photo_failed(), ID3D11Texture2D_Release(g[i].copy), g[i].copy = NULL;
+        } else if (g[i].copy && g[i].photo.done) {
+            ID3D11DeviceContext1_Unmap(g_ctx, (ID3D11Resource *)g[i].copy, 0);
+            ID3D11Texture2D_Release(g[i].copy), g[i].copy = NULL, g[i].mapped = 0;
+        }
+        if (!g[i].copy) free_one = &g[i];
+    }
+    if (!photo_wanted() || !free_one) return;
+    static Surf half;
+    ID3D11Texture2D *from = NULL;
+    D3D11_BOX box = {(UINT)vp->TopLeftX, (UINT)vp->TopLeftY, 0, (UINT)(vp->TopLeftX + vp->Width), (UINT)(vp->TopLeftY + vp->Height), 1};
+    if (g_supersampled) {
+        D3D11_VIEWPORT hv = {0, 0, floorf(h / 2 * vp->Width / vp->Height + 0.5f), (float)(h / 2), 0, 1};
+        surf(&half, (UINT)hv.Width, h / 2, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+        if (half.tex) {
+            downsample(from = half.tex, &hv, frame, w, h, 0, 0), box = (D3D11_BOX){0, 0, 0, half.w, half.h, 1};
+            ID3D11Texture2D_AddRef(from);
+        }
+    }
+    if (!from && !(from = in_8bit(back))) {
+        photo_failed();
+        return;
+    }
+    D3D11_TEXTURE2D_DESC td = {box.right - box.left, box.bottom - box.top, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
+                               D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &free_one->copy))) {
+        free_one->copy = NULL;
+        photo_failed();
+        ID3D11Texture2D_Release(from);
+        return;
+    }
+    ID3D11DeviceContext1_CopySubresourceRegion(g_ctx, (ID3D11Resource *)free_one->copy, 0, 0, 0, 0, (ID3D11Resource *)from, 0, &box);
+    ID3D11Texture2D_Release(from);
+    free_one->photo.w = td.Width, free_one->photo.h = td.Height;
 }
 
 /* an achievement just earned (achieve.c), at the bottom middle as the Xbox 360 showed them, in our colours: a red ring
@@ -2516,6 +3408,91 @@ static void achieve_toast(ID3D11Texture2D *back, UINT sw, UINT sh) {
         pass(rtv, &vp, ps, srv, cb, 1), ID3D11RenderTargetView_Release(rtv);
 }
 
+/* ---------------- HDR: the window ---------------- */
+
+/* The finished picture (colours as displayed, white 1) as the light an HDR window shows: scRGB, linear, 1 = 80 nits.
+ * Gamma 2.2, as an SDR screen has; Windows gives SDR windows sRGB's curve, whose darkest greys come out lighter. Past
+ * white each channel eases towards the peak, never past it. (Scaled together, to keep a glint's hue, the others fell
+ * below what SDR shows: a white glint on blue paint came out blue, and darker.) a: white and the peak, in 80 nits */
+static const char g_hdr_ps[] =
+    "Texture2D t : register(t0); cbuffer c : register(b0) { float4 a; };"
+    " float4 main(float4 pos : SV_Position) : SV_Target {"
+    " float3 v = pow(max(t.Load(int3(pos.xy, 0)).rgb, 0), 2.2);"
+    " float room = max(a.y / a.x - 1, 0.001);"
+    " return float4((min(v, 1) + room * (1 - exp(-max(v - 1, 0) / room))) * a.x, 1); }";
+static void hdr_encode(ID3D11RenderTargetView *rtv, UINT w, UINT h, ID3D11ShaderResourceView *picture, float white, float peak) {
+    static ID3D11PixelShader *ps;
+    if (!ps) ps = pixel_shader(g_hdr_ps);
+    float cb[16] = {white / 80, peak / 80};
+    pass(rtv, &(D3D11_VIEWPORT){0, 0, (float)w, (float)h, 0, 1}, ps, picture, cb, 0);
+}
+
+/* HDRTEST=1: colours through hdr_encode and read back: white where it is set, everything up to it on the curve, past it
+ * rising and never over the peak, each channel by itself */
+static void hdr_selftest(void) {
+    static const float in[8][4] = {{0, 0, 0}, {.5f, .5f, .5f}, {1, 1, 1}, {1.2f, 1.2f, 1.2f}, {2, 2, 2}, {3, 3, 3}, {2, .5f, .25f}, {-1, .5f, 0}};
+    const float white = 200, peak = 1000, (*o)[4];
+    D3D11_TEXTURE2D_DESC td = {8, 1, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE};
+    D3D11_SUBRESOURCE_DATA init = {in, sizeof in};
+    ID3D11Texture2D *src = NULL, *st = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    static Surf out;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Device_CreateTexture2D(g_dev, &td, &init, &src);
+    if (src) ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)src, NULL, &srv);
+    surf(&out, 8, 1, td.Format, D3D11_BIND_RENDER_TARGET);
+    td.Usage = D3D11_USAGE_STAGING, td.BindFlags = 0, td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &st);
+    if (!srv || !out.rtv || !st) fail("HDRTEST textures", 0);
+    hdr_encode(out.rtv, 8, 1, srv, white, peak);
+    ID3D11DeviceContext1_CopyResource(g_ctx, (ID3D11Resource *)st, (ID3D11Resource *)out.tex);
+    if (FAILED(ID3D11DeviceContext1_Map(g_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) fail("HDRTEST readback", 0);
+    o = m.pData;
+#define CLOSE(a, b) (fabsf((a) - (b)) < 0.002f * (1 + (b)))
+    int ok = o[0][0] == 0 && CLOSE(o[1][0], powf(.5f, 2.2f) * 2.5f) && CLOSE(o[2][0], 2.5f) && o[3][0] > o[2][0] && o[4][0] > o[3][0] &&
+             o[5][0] > o[4][0] && o[5][0] <= 12.5f && CLOSE(o[6][0], o[4][0]) && CLOSE(o[6][1], o[1][0]) &&
+             CLOSE(o[6][2], powf(.25f, 2.2f) * 2.5f) && o[7][0] == 0 && CLOSE(o[7][1], o[1][1]);
+#undef CLOSE
+    fprintf(stderr, "[hdr] self-test %s: 0, 0.5, 1, 1.2, 2 and 3 show at %.1f, %.1f, %.1f, %.1f, %.1f and %.1f nits\n", ok ? "passed" : "FAILED",
+            o[0][0] * 80, o[1][0] * 80, o[2][0] * 80, o[3][0] * 80, o[4][0] * 80, o[5][0] * 80);
+    ID3D11DeviceContext1_Unmap(g_ctx, (ID3D11Resource *)st, 0);
+    ID3D11ShaderResourceView_Release(srv), ID3D11Texture2D_Release(src), ID3D11Texture2D_Release(st);
+}
+
+/* the window's surfaces at its size, floating point while HDR is wanted and its screen shows it, and with them the game's
+ * (targets_hdr); white and peak: how bright to show them, in nits */
+static void window_size(UINT w, UINT h, float *white, float *peak) {
+    static UINT sw, sh;
+    static int refused;
+    AcquireSRWLockShared(&g_vb_lock);
+    Screen s = g_screen;
+    ReleaseSRWLockShared(&g_vb_lock);
+    int hdr = g_hdr_want && s.hdr && !refused;
+    *peak = g_hdr_peak ? g_hdr_peak : s.peak >= 100 ? s.peak : 600; /* a screen that names none: a modest HDR one's */
+    /* auto: as bright as Windows' own, with half of what the screen can left for the light past it */
+    *white = g_hdr_white ? g_hdr_white : fminf(s.white > 0 ? s.white : 200, *peak / 2);
+    if (*white > *peak) *white = *peak;
+    if (!sw) sw = g_win_w, sh = g_win_h;
+    if (w == sw && h == sh && hdr == g_hdr) return;
+    HRESULT hr = IDXGISwapChain1_ResizeBuffers(g_swap, 0, w, h, SCREEN_FORMAT(hdr), 0);
+    if (FAILED(hr) && hdr && !g_hdr) { /* as before then, at the new size */
+        fprintf(stderr, "[render] no HDR window (%08lX): SDR\n", (unsigned long)hr);
+        refused = 1, hdr = 0, hr = IDXGISwapChain1_ResizeBuffers(g_swap, 0, w, h, SCREEN_FORMAT(0), 0);
+    }
+    sw = w, sh = h;
+    if (FAILED(hr) || hdr == g_hdr) return;
+    g_hdr = hdr;
+    IDXGISwapChain3 *sc;
+    if (SUCCEEDED(IDXGISwapChain1_QueryInterface(g_swap, &IID_IDXGISwapChain3, (void **)&sc))) {
+        IDXGISwapChain3_SetColorSpace1(sc, hdr ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        IDXGISwapChain3_Release(sc);
+    }
+    targets_hdr();
+    if (hdr) fprintf(stderr, "[render] HDR on: white at %.0f nits, light up to %.0f (the screen says %.0f, Windows' white %.0f)\n",
+                     *white, *peak, s.peak, s.white);
+    else fprintf(stderr, "[render] HDR off\n");
+}
+
 /* The CRTC now scans out the framebuffer at guest address `addr`: show its host target. The frame (640x480, or the
  * game's own 1280x720 / 1920x1080 with VIDEOMODE) and the video overlay are composed at RENDER_SCALE, then fitted
  * into the window at the picture's aspect, black bars around: 16:9 when the game renders anamorphic widescreen, as
@@ -2633,48 +3610,95 @@ static void hitch_check(void) {
     last = now, compiles = g_compiles_made, uploads = g_tex_uploads, targets = g_targets_made, loads = tl,
     evictions = te, tex_ticks = g_tex_ticks;
 }
+/* the graphics card's pace (#51): an event ahead of each Present. Nothing else holds the port to the card (the game's
+ * fences are answered once its commands are recorded, and Present never waits), so at a frame rate above what the card
+ * manages its queue only grew: 1 picture a second, then the driver blocked and the game stopped too */
+static ID3D11Query *g_pace[2];
+static uint32_t g_paced;
+static void pace_mark(void) {
+    ID3D11Query **q = &g_pace[g_paced++ & 1];
+    D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+    if (!*q) ID3D11Device_CreateQuery(g_dev, &qd, q);
+    if (*q) ID3D11DeviceContext1_End(g_ctx, (ID3D11Asynchronous *)*q);
+}
+/* the card has not finished the present before last: the next picture and the game's next frame wait (with the GPU
+ * lock held; not for a lost device, which answers with an error) */
+int render_behind(void) {
+    ID3D11Query *q = g_pace[g_paced & 1];
+    return q && ID3D11DeviceContext1_GetData(g_ctx, (ID3D11Asynchronous *)q, NULL, 0, 0) == S_FALSE;
+}
+void render_skip(void) { g_frame++; } /* a vblank without a present: textures are still looked at again */
+
 static void present(uint32_t addr) {
-    static int frame, shot = -2;
+    /* PRESENTLOG=1 (a test): every 180 presents, the average ms of each step (PMARK) */
+    static int plog = -1, pn;
+    static double pt[6];
+    static LARGE_INTEGER pf, pq0;
+    LARGE_INTEGER pq;
+    if (plog < 0) plog = getenv("PRESENTLOG") != NULL, QueryPerformanceFrequency(&pf);
+#define PMARK(i) if (plog) QueryPerformanceCounter(&pq), pt[i] += (double)(pq.QuadPart - pq0.QuadPart) * 1000 / pf.QuadPart, pq0 = pq
+    if (plog) QueryPerformanceCounter(&pq0);
+    static uint32_t last_addr, newest; /* newest: the latest scene shown (Snapshot.nth) */
+    static int frame, shot = -2, live; /* live: the frame shown is that scene's */
     static char screen[64]; /* the screen on top, for resolve()'s waiting */
     if (strncmp(screen, forza_screen(), sizeof screen - 1)) strncpy(screen, forza_screen(), sizeof screen - 1), g_scene_frame = g_frame;
+    static int mouse;
+    if (mouse != mouse_use()) mouse = mouse_use(), PostMessageA(g_hwnd, WM_APP + 1, 0, 0); /* the cursor goes or comes back */
     static ID3D11Texture2D *composed;
     static ID3D11ShaderResourceView *composed_srv;
-    static UINT cw, ch, sw, sh;
+    static UINT cw, ch;
+    static int chdr;
     if (shot == -2) shot = getenv("SCREENSHOT") ? atoi(getenv("SCREENSHOT")) : -1;
     if (frame % 15 == 0 && texpack_poll_keys()) render_texpack(1);
     texture_age();
     if (frame % 15 == 0 && DeleteFileA("build/wbuf.now")) fprintf(stderr, "[render] w-buffer %s\n", (g_wbuf ^= 1) ? "on" : "off");
     if (frame % 15 == 0 && DeleteFileA("build/rt.now")) shot = frame + 1; /* SCREENSHOT's pictures of the next frame, now */
+    PMARK(0); /* the texture pack's keys, textures aged, trigger files */
     RECT cr;
     GetClientRect(g_hwnd, &cr);
     if (cr.right <= 0 || cr.bottom <= 0) { /* minimised */
+        pace_mark(); /* the game draws on */
+        live = 0;    /* the next one shown may be another in the same buffer */
         g_frame++;
         return;
     }
-    if (!sw) sw = g_win_w, sh = g_win_h;
-    if ((UINT)cr.right != sw || (UINT)cr.bottom != sh) {
-        sw = cr.right, sh = cr.bottom;
-        IDXGISwapChain1_ResizeBuffers(g_swap, 0, sw, sh, DXGI_FORMAT_UNKNOWN, 0);
-    }
+    UINT sw = cr.right, sh = cr.bottom;
+    float white, peak;
+    window_size(sw, sh, &white, &peak);
     float aspect = g_wide ? 16.0f / 9 * g_widen : 4.0f / 3;
     D3D11_VIEWPORT vp = {0, 0, (float)sw, (float)sh, 0, 1};
-    if (vp.Width > vp.Height * aspect) vp.Width = floorf(vp.Height * aspect), vp.TopLeftX = floorf((sw - vp.Width) / 2);
-    else vp.Height = floorf(vp.Width / aspect), vp.TopLeftY = floorf((sh - vp.Height) / 2); /* whole pixels, for FSR */
+    if (vp.Width > vp.Height * aspect) vp.Width = roundf(vp.Height * aspect), vp.TopLeftX = floorf((sw - vp.Width) / 2);
+    else vp.Height = roundf(vp.Width / aspect), vp.TopLeftY = floorf((sh - vp.Height) / 2); /* whole pixels, for FSR 1 */
     Target *t = find_target(addr, 0);
     if (t) g_present_w = t->w, g_present_h = t->h, g_present_hw = t->hw; /* the scene is a target at least this size */
     UINT w = t ? t->hw : (UINT)(640 * RENDER_SCALE * g_widen), h = t ? t->hh : 480 * RENDER_SCALE;
-    if (!composed || w != cw || h != ch) {
+    int hdr = t ? t->hdr : g_hdr;
+    /* a window as tall as the frame but a hair too narrow (1706x960, 2292x960 with ULTRAWIDE) left the picture a line or two
+     * short, too few for FSR 1: it gets the frame's lines */
+    if (vp.Height < h && h - vp.Height <= 2 && h <= sh) vp.Height = (float)h, vp.TopLeftY = floorf((sh - vp.Height) / 2);
+    if (!composed || w != cw || h != ch || hdr != chdr) {
         if (composed) ID3D11ShaderResourceView_Release(composed_srv), ID3D11Texture2D_Release(composed);
-        D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+        D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, SCREEN_FORMAT(hdr), {1, 0}, D3D11_USAGE_DEFAULT,
                                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
         if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &composed)) ||
             FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)composed, NULL, &composed_srv)))
             fail("composed frame", 0);
-        cw = w, ch = h;
+        cw = w, ch = h, chdr = hdr;
         fprintf(stderr, "[render] presenting %ux%u frames\n", t ? t->w : 640, h / RENDER_SCALE);
     }
     ID3D11Texture2D *back;
-    if (FAILED(IDXGISwapChain1_GetBuffer(g_swap, 0, &IID_ID3D11Texture2D, (void **)&back))) return;
+    PMARK(1); /* the window, the frame's target and its composed copy */
+    if (FAILED(IDXGISwapChain1_GetBuffer(g_swap, 0, &IID_ID3D11Texture2D, (void **)&back))) {
+        /* the driver went and the window changed size before Present could say so: it has no buffers any more */
+        if (ID3D11Device_GetDeviceRemovedReason(g_dev) != S_OK) fail("GetBuffer", 0);
+        return;
+    }
+    static Surf picture; /* HDR: what follows draws in colours as displayed here; hdr_encode makes the window's of it */
+    ID3D11Texture2D *window = NULL;
+    if (g_hdr) {
+        surf(&picture, sw, sh, SCREEN_FORMAT(1), D3D11_BIND_RENDER_TARGET);
+        if (picture.rtv) window = back, back = picture.tex, ID3D11Texture2D_AddRef(back);
+    }
     if (t) {
         D3D11_BOX box = {0, 0, 0, w, h, 1};
         ID3D11DeviceContext1_CopySubresourceRegion(g_ctx, (ID3D11Resource *)composed, 0, 0, 0, 0,
@@ -2682,8 +3706,9 @@ static void present(uint32_t addr) {
     }
     composite_overlay(composed, t ? t->srv : NULL);
     if (g_menu_sides < 0) g_menu_sides = cfg_get("MENUSIDES", "menusides", 1);
-    if (g_widen > 1 && g_menu_sides && g_frame - g_wide3d_frame > 8 && !forza_race_view())
+    if (g_widen > 1 && g_menu_sides && g_frame - g_wide3d_frame > (uint32_t)g_vblank_hz / 5 && !forza_race_view())
         menu_sides(composed, composed_srv, w, h);
+    PMARK(2); /* the back buffer, the frame copied, the overlay */
     ID3D11RenderTargetView *back_rtv;
     if (SUCCEEDED(ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)back, NULL, &back_rtv))) {
         static const float black[4] = {0, 0, 0, 1}; /* the bars around the picture */
@@ -2694,7 +3719,15 @@ static void present(uint32_t addr) {
      * the frame's size (DLAA at 7680x4320 for 1080i at scale 4: ~99 new frames a second against 144 without) to be
      * shrunk anyway; they, their motion vectors and the jitter rest meanwhile */
     g_supersampled = vp.Width * 2 <= w && vp.Height * 2 <= h;
-    const Snapshot *snap = t ? scene_of(t->addr) : NULL;
+    g_out_w = (UINT)vp.Width, g_out_h = (UINT)vp.Height;
+    if (g_out_w < w || g_out_h < h) g_out_w = w, g_out_h = h;
+    /* a menu comes in the buffers the last scene was in, whose motion is still kept under their addresses: a frame's own is
+     * newer than any shown before. The same address again is the same frame (nv2a_flip_count cannot tell: the driver writes
+     * the address at every vblank), unless a video plays over it */
+    const Snapshot *snap = t && !g_ov.on ? scene_of(t->addr) : NULL;
+    live = snap && (snap->nth > newest || (live && addr == last_addr));
+    if (live) newest = snap->nth;
+    else snap = NULL;
     static int show_mv = -1; /* MVSHOW=1: the scene's motion instead of the picture (red right, green down, x40) */
     if (show_mv < 0) show_mv = getenv("MVSHOW") != NULL;
     if (show_mv && snap) {
@@ -2707,9 +3740,11 @@ static void present(uint32_t addr) {
         ID3D11RenderTargetView *brtv;
         if (SUCCEEDED(ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)back, NULL, &brtv)))
             pass(brtv, &vp, mvps, snap->mv_srv, NULL, 0), ID3D11RenderTargetView_Release(brtv);
-    } else if (g_fsr >= 2 && !g_supersampled && snap && temporal(back, &vp, composed, w, h, snap)) {
-    } else if (g_fsr && vp.Width >= w && vp.Height >= h && (vp.Width > w || vp.Height > h)) fsr(back, &vp, composed_srv, w, h);
-    else downsample(back, &vp, composed_srv, w, h);
+    } else if (g_fsr >= 2 && !g_supersampled && snap && temporal(back, &vp, composed, composed_srv, w, h, snap, hdr)) {
+    } else if (g_fsr && vp.Width >= w && vp.Height >= h && (vp.Width > w || vp.Height > h)) fsr(back, &vp, composed_srv, w, h, hdr);
+    else downsample(back, &vp, composed_srv, w, h, 0, 0);
+    PMARK(3); /* cleared, then scaled to the window (upscaler, FSR 1 or shrunk) */
+    photo_frame(back, &vp, composed_srv, w, h);
     version_text(back, sw, sh);
     achieve_toast(back, sw, sh);
     if (t && (frame++ == shot || DeleteFileA("build/targets.now"))) { /* or once build/targets.now is created */
@@ -2730,15 +3765,32 @@ static void present(uint32_t addr) {
             screenshot(back, path);
         }
     }
+    if (window) {
+        ID3D11RenderTargetView *rtv;
+        if (SUCCEEDED(ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource *)window, NULL, &rtv)))
+            hdr_encode(rtv, sw, sh, picture.srv, white, peak), ID3D11RenderTargetView_Release(rtv);
+        ID3D11Texture2D_Release(window);
+    }
     ID3D11Texture2D_Release(back);
-    static uint32_t last_addr;
     if (addr != last_addr) hitch_check(); /* the game flips between buffers: a new address is a new frame */
     g_new += addr != last_addr, last_addr = addr;
     g_frame++;
     /* pacing comes from the emulated vblank, and this thread holds the guest lock: never wait for the display (above
      * its refresh, a waiting present held the lock nearly always and the game stopped); a frame it has no room for is
      * dropped, the next vblank brings a newer one */
-    if (IDXGISwapChain1_Present(g_swap, 0, DXGI_PRESENT_DO_NOT_WAIT) != DXGI_ERROR_WAS_STILL_DRAWING) g_shown++;
+    PMARK(4); /* the version, the achievement pop-up, screenshots */
+    pace_mark();
+    HRESULT hr = IDXGISwapChain1_Present(g_swap, 0, DXGI_PRESENT_DO_NOT_WAIT);
+    /* the driver was updated, or hung and was restarted: without this the game went on behind a picture that stood still */
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) fail("Present", hr);
+    if (hr != DXGI_ERROR_WAS_STILL_DRAWING) g_shown++;
+    PMARK(5); /* Present */
+    if (plog && ++pn == 180) {
+        fprintf(stderr, "[present] ms each: housekeeping %.2f, target %.2f, copy+overlay %.2f, scale %.2f, extras %.2f, Present %.2f\n",
+                pt[0] / pn, pt[1] / pn, pt[2] / pn, pt[3] / pn, pt[4] / pn, pt[5] / pn);
+        pn = 0, memset(pt, 0, sizeof pt);
+    }
+#undef PMARK
 }
 
 /* FPSLOG=1: every 2 s, the presents per second, how evenly they come (average and worst spacing, how many over 20 ms)

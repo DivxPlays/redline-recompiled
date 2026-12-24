@@ -1,0 +1,5 @@
+The XbSymbolDatabase database (the files here marked "SPDX-License-Identifier:
+ODbL-1.0") is made available under the Open Database License (ODbL) v1.0:
+https://opendatacommons.org/licenses/odbl/1-0/
+
+The rest of this folder is under the MIT licence in LICENSE.

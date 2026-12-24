@@ -19,7 +19,8 @@ GitHub (the choice page: https://claude.ai/artifact/AdG2EHGvdTWaJZR14Ty1fJ):
   32:9 ultrawide, 32 achievements, 8 languages, 0 files of the game), the alpha and AI notes, the contents, the
   trailer and the sections.
 - **Contents style:** 16 Image Buttons: a centred row of outlined buttons, one per section
-  (`docs/images/look-nav-<section>.svg`).
+  (`docs/images/look-nav-<section>.svg`; 13 pixels a letter and 42 more wide, 40 high). 0.4.0 added Photo Mode, Your
+  music, Steering wheels and HDR in the same style.
 - **FAQ:** yes, as folded questions after the 4x textures section.
 - Images: `docs/images/look-stat-0..5.svg` (400x200 tiles: `#1A0B0D` to `#060506`, a red `#E3262E` top edge, the
   figure in `#F3EEEE`, its label in red, a line in `#AE9FA1`) and `look-nav-*.svg` (`#1A0B0D` with a red outline),

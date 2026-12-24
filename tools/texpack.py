@@ -11,21 +11,23 @@ wrapping around before upscaling and cropped after, so tiling textures (road, gr
 than --max on a side are scaled down to it. Opaque textures are written as JPEG (quality 95, no chroma subsampling),
 the others as PNG. Textures already in the pack are skipped, so it can be run again after playing more with the dump
 on. Tiny (under 16 pixels a side), single-colour and mostly transparent textures are left alone (see wanted()).
-dump/nopack.txt (tools/texextract.py) names the fonts, which are left alone (the UI fills boxes from single texels of
-its text font). dump/aliases.txt names lower mip levels the game draws as textures of their own; they are not
+dump/nopack.txt (tools/texextract.py) names the ones left alone: fonts, the speedometer dials and what is as large as
+--max already. dump/soft.txt names the menus' backgrounds, kept within the original's own shades (clamp()). A pack from
+before those rules (no v2.txt in it) has its files for both removed first. dump/aliases.txt names lower mip levels the game draws as textures of their own; they are not
 upscaled but listed in the pack's aliases.txt with the whole texture's key, which the game loads in their place.
 Upscaling goes in batches (--batch, 400), so the temporary files stay small.
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
-import tempfile
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAD = 16  # pixels of wrap-around context on each side
 
 
@@ -52,32 +54,62 @@ def back_project(orig, up):
     return Image.fromarray(np.clip(u + 0.5, 0, 255).astype(np.uint8))
 
 
-def esrgan(exe, src, dst, gpu, on_file=None):
-    """realesrgan on a folder; on_file() after each picture it finishes (its -v lines end "done")"""
+def clamp(orig, up):
+    """up, no darker or lighter than the 3x3 pixels of orig around each place: without the lines the model invents"""
+    lo, hi = (np.asarray(orig.filter(f(3)).resize(up.size, Image.BILINEAR)) for f in (ImageFilter.MinFilter, ImageFilter.MaxFilter))
+    return Image.fromarray(np.clip(np.asarray(up), lo, hi))
+
+
+small = []  # once the card ran out of memory: smaller tiles, one picture at a time, for the rest of the run
+
+
+def esrgan(exe, src, dst, gpu=None, on_file=None, jobs="1:2:2"):
+    """realesrgan on a folder; on_file() after each picture it finishes (its -v lines end "done"). It ignores a failed
+    Vulkan call: it crashes soon after, or carries on with broken pictures and exits 0, so its "vk... failed" lines are
+    what counts. Then once more in small pieces: 0.6 GB of graphics memory instead of 2.3 (measured; the model alone
+    takes 0.55, so 32-pixel tiles would save next to nothing and take three times as long). A Radeon built into a
+    processor fails either way: on those it only uses the 256 MB the processor can write to."""
     os.makedirs(dst, exist_ok=True)
     cmd = [exe, "-i", src, "-o", dst, "-n", "realesrgan-x4plus", "-f", "png", "-v"]
     if gpu is not None:
         cmd += ["-g", str(gpu)]
-    p = subprocess.Popen(cmd, cwd=os.path.dirname(exe), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         errors="replace")
-    tail = []
-    for line in p.stdout:
-        if line.rstrip().endswith(" done"):
-            if on_file:
-                on_file()
-        elif not line.startswith("[") and line.strip() not in ("", "0.00%"):
-            tail = (tail + [line])[-20:]
-    if p.wait():  # its own words first: the launcher shows the last line as the reason
-        print("".join(tail)[-2000:])
-        sys.exit("Real-ESRGAN stopped: it needs a graphics card that runs Vulkan, with its driver up to date.")
+    told = 0  # pictures on_file() was called for: a second try does them all again
+    while True:
+        p = subprocess.Popen(cmd + (small or ["-j", jobs]), cwd=os.path.dirname(exe), stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, errors="replace")
+        tail, failed, done = [], "", 0
+        for line in p.stdout:
+            if line.rstrip().endswith(" done"):
+                done += 1
+                if on_file and done > told:
+                    told = done
+                    on_file()
+            elif not line.startswith("[") and line.strip() not in ("", "0.00%"):
+                tail = (tail + [line])[-20:]
+                bad = re.search(r"vk\w+ failed.*", line)
+                failed = failed or (bad.group().strip() if bad else "")
+        if not p.wait() and not failed:
+            return
+        if not failed or small:
+            break
+        print(f"Real-ESRGAN: {failed}. Trying again in smaller pieces, which is slower.", flush=True)
+        small.extend(["-t", "64", "-j", "1:1:1"])
+    print("".join(tail)[-2000:])  # its own words first: the launcher shows the last line as the reason
+    if failed:
+        if failed.endswith(("-1", "-2")):  # VK_ERROR_OUT_OF_HOST_MEMORY, ..._DEVICE_MEMORY
+            sys.exit(f"Real-ESRGAN ran out of graphics memory, even in small pieces ({failed}). It needs a dedicated "
+                     "card with 2 GB or more.")
+        sys.exit(f"Real-ESRGAN could not finish on your graphics card ({failed}). Its driver may need an update.")
+    sys.exit("Real-ESRGAN stopped: it needs a graphics card that runs Vulkan, with its driver up to date.")
 
 
 def upscale(args, batch, progress=None):
     """batch: [(key, image)] -> the pack's files; progress(fraction of the batch done) as the pictures come back"""
-    tmp = tempfile.mkdtemp(prefix="texpack")
+    tmp = os.path.join(ROOT, "build", "texpack_tmp")
+    shutil.rmtree(tmp, ignore_errors=True)  # what a stop left (the launcher's Cancel ends the process): up to 0.7 GB
     try:
         rgb_in, alpha_in = os.path.join(tmp, "rgb"), os.path.join(tmp, "alpha")
-        os.makedirs(rgb_in), os.makedirs(alpha_in)
+        os.makedirs(rgb_in, exist_ok=True), os.makedirs(alpha_in, exist_ok=True)
         jobs = {}
         for key, im in batch:
             a = np.asarray(im)
@@ -103,6 +135,8 @@ def upscale(args, batch, progress=None):
             box = (PAD * 4, PAD * 4, PAD * 4 + w * 4, PAD * 4 + h * 4)
             rgb = Image.open(os.path.join(tmp, "rgb4", key + ".png")).convert("RGB").crop(box)
             out = back_project(im.convert("RGB"), rgb)
+            if key in args.soft:
+                out = clamp(im.convert("RGB"), out)
             if has_alpha:
                 alpha = Image.open(os.path.join(tmp, "alpha4", key + ".png")).convert("L").crop(box)
                 out = Image.merge("RGBA", (*out.split(), back_project(im.getchannel("A"), alpha)))
@@ -124,12 +158,42 @@ def upscale(args, batch, progress=None):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def keys(path):
+    if not os.path.exists(path):
+        return set()
+    with open(path) as f:
+        return {line.strip() for line in f}
+
+
+def drop_old(out, redo):
+    """from a pack made before 0.4.0, the files for redo's keys, into build/replaced_textures (one may be the player's own:
+    a copied file keeps its old date); ones newer than its aliases.txt (written last) stay: this run's own after a stop, or
+    pictures put there since"""
+    mark, made = os.path.join(out, "v2.txt"), os.path.join(out, "aliases.txt")
+    if os.path.exists(mark):
+        return
+    whole, aside, n = os.path.exists(made), os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(out))), "replaced_textures"), 0
+    for f in os.listdir(out):
+        path = os.path.join(out, f)
+        if (re.fullmatch(r"[0-9A-F]{16}\.(png|jpg)", f, re.I) and f[:16].upper() in redo
+                and not (whole and os.path.getmtime(path) > os.path.getmtime(made))):
+            os.makedirs(aside, exist_ok=True)
+            to = os.path.join(aside, f)
+            while os.path.exists(to):
+                to += "~"
+            shutil.move(path, to)
+            n += 1
+    if n:
+        print(f"{n} pictures of the earlier version are in {aside} now; delete it unless one was your own", flush=True)
+    if not whole:  # a whole one gets its mark at the end, so the launcher offers the update until then
+        open(mark, "w").close()
+
+
 def main():
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dump", default=os.path.join(root, "build", "textures", "dump"))
-    ap.add_argument("--out", default=os.path.join(root, "build", "textures", "redline4x"))
-    ap.add_argument("--esrgan", default=os.path.join(root, "build", "realesrgan", "realesrgan-ncnn-vulkan.exe"))
+    ap.add_argument("--dump", default=os.path.join(ROOT, "build", "textures", "dump"))
+    ap.add_argument("--out", default=os.path.join(ROOT, "build", "textures", "redline4x"))
+    ap.add_argument("--esrgan", default=os.path.join(ROOT, "build", "realesrgan", "realesrgan-ncnn-vulkan.exe"))
     ap.add_argument("--max", type=int, default=2048)
     ap.add_argument("--gpu", type=int)
     ap.add_argument("--batch", type=int, default=400)
@@ -140,10 +204,14 @@ def main():
             os.remove(os.path.join(args.out, f))
     alias_file = os.path.join(args.dump, "aliases.txt")
     aliases = dict(line.split() for line in open(alias_file)) if os.path.exists(alias_file) else {}
-    nopack_file = os.path.join(args.dump, "nopack.txt")  # fonts (tools/texextract.py)
-    nopack = {line.strip() for line in open(nopack_file)} if os.path.exists(nopack_file) else set()
+    nopack, args.soft = keys(os.path.join(args.dump, "nopack.txt")), keys(os.path.join(args.dump, "soft.txt"))
     if not nopack:
         print("no dump/nopack.txt: run tools/texextract.py first, or the fonts get upscaled and the UI's boxes blur")
+    new = os.path.exists(os.path.join(args.dump, "soft.txt"))  # the lists of 0.4.0's texextract.py
+    if new:
+        drop_old(args.out, nopack | args.soft)
+    else:
+        print("no dump/soft.txt: run tools/texextract.py first, or dials and menu backgrounds stay as 0.3.0 made them")
     done = {os.path.splitext(f)[0].upper() for f in os.listdir(args.out) if f[:16] != "aliases."}
     todo = sorted(f for f in os.listdir(args.dump) if f.lower().endswith(".dds") and f[:16].upper() not in done
                   and f[:16].upper() not in aliases and f[:16].upper() not in nopack)  # a lower mip level of a whole texture gets that one's picture
@@ -167,8 +235,12 @@ def main():
             batch, start = [], i + 1
     progress(len(todo))
     have = {os.path.splitext(f)[0].upper() for f in os.listdir(args.out)}
-    with open(os.path.join(args.out, "aliases.txt"), "w") as f:
+    path = os.path.join(args.out, "aliases.txt")
+    with open(path + ".tmp", "w") as f:
         f.writelines(f"{k} {v}\n" for k, v in sorted(aliases.items()) if v in have)
+    os.replace(path + ".tmp", path)
+    if new:
+        open(os.path.join(args.out, "v2.txt"), "w").close()
     print(f"wrote {n} textures to {args.out}; {sum(1 for v in aliases.values() if v in have)} aliases")
 
 

@@ -27,8 +27,8 @@ static void *grow(void *p, uint32_t *cap, uint32_t need, size_t elem) {
     *cap = need * 2 > 1024 ? need * 2 : 1024;
     p = realloc(p, *cap * elem);
     if (!p) {
-        fprintf(stderr, "[pgraph] out of memory\n");
-        exit(6);
+        fprintf(stderr, "pgraph: out of memory\n");
+        fatal_exit(6);
     }
     return p;
 }
@@ -273,13 +273,14 @@ void pgraph_surface(Surface *s) {
      * HUD and the race itself set viewports, which D3D makes the surface clip, inside 640x480 on the HD back buffers:
      * linear surfaces that wide by their pitch, which D3D may round up (1920 x 2 AA x 4 = 15360 bytes, pitch 16384).
      * Such draws are stretched over the surface, as the 480-line widescreen mode has the TV stretch them; ui_w x ui_h
-     * is the extent they were drawn in.
+     * is the extent they were drawn in. Not a surface as wide that never was a screen: the livery editor's strips of
+     * layer thumbnails (2048x64) had their first ten stretched, and showed slices of other logos.
      * shortcut: an HD viewport other than those fractions inside the top-left 640x480 is stretched too; none seen. */
     uint32_t hd_w = pgraph_hd_width(), hd_h = hd_w * 9 / 16, w0 = s->clip_x + s->clip_w, h0 = s->clip_y + s->clip_h;
     uint32_t pitch = g_k[KM(0x020C)] & 0xFFFF, row = hd_w * s->aa_x * 4;
     s->ui_w = s->ui_h = 0;
     if (hd_w && ((fmt >> 8) & 15) == 1 && pitch >= row && pitch < row + row / 4 && w0 <= 640 && h0 <= 480 &&
-        !(hd_part(s->clip_w, hd_w) && hd_part(s->clip_h, hd_h))) {
+        ((w0 == 640 && h0 == 480) || render_is_screen(s->color_addr)) && !(hd_part(s->clip_w, hd_w) && hd_part(s->clip_h, hd_h))) {
         s->ui_w = w0, s->ui_h = h0;
         s->clip_x = s->clip_x * hd_w / 640, s->clip_w = s->clip_w * hd_w / 640;
         s->clip_y = s->clip_y * hd_h / 480, s->clip_h = s->clip_h * hd_h / 480;

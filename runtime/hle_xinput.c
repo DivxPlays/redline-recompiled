@@ -8,6 +8,7 @@
  * The keyboard has two sets of bindings, rebindable in Recomp Settings (recomp.ini key_<name> = virtual-key code):
  * driving keys apply while the race is on screen, menu keys while any menu is (the pause menu too), so Escape can
  * pause a race and still mean Back in menus. A key held when the set changes counts again only once released.
+ * Two keys are this port's own, whichever set applies: a screenshot (photo.c), and Photo Mode in a replay.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -15,6 +16,8 @@
 #include <string.h>
 #include <SDL3/SDL.h>
 
+#include "photo.h"
+#include "wheel.h"
 #include "xbox.h"
 
 #define ARG(i) M32(c->esp + 4 + 4 * (i))
@@ -47,11 +50,20 @@ static struct {
     uint16_t rumble[2]; /* left (low frequency), right motor, as the guest last set them */
 } g_slot[4];
 static volatile LONG g_last_device = DEV_KEYBOARD;
+static volatile ULONGLONG g_pad_used; /* GetTickCount64 of the last press or stick push on a pad */
+static volatile ULONGLONG g_wheel_used; /* the same when it was a wheel's button */
 
+/* The Deck's own controller (28DE:1205: in Desktop Mode, or started outside Steam), or on a Deck (Steam sets
+ * SteamDeck=1 for what it starts there, 0 on other PCs) Steam Input's virtual pad (28DE:11FF), which reports itself
+ * as an Xbox one */
 static int device_of(SDL_Gamepad *p) {
+    const char *sd = getenv("SteamDeck");
+    int deck = sd && !strcmp(sd, "1");
+    Uint16 vid = SDL_GetGamepadVendor(p), pid = SDL_GetGamepadProduct(p);
+    if (vid == 0x28DE && (pid == 0x1205 || (deck && pid == 0x11FF))) return DEV_DECK;
     switch (SDL_GetGamepadType(p)) {
     case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5: return DEV_PLAYSTATION;
-    case SDL_GAMEPAD_TYPE_XBOX360: case SDL_GAMEPAD_TYPE_XBOXONE: return DEV_XBOX;
+    case SDL_GAMEPAD_TYPE_XBOX360: case SDL_GAMEPAD_TYPE_XBOXONE: return deck ? DEV_DECK : DEV_XBOX;
     default: return DEV_OTHER;
     }
 }
@@ -81,9 +93,21 @@ static void read_gamepad(SDL_Gamepad *g, Pad *p) {
     p->thumb[3] = ry == -32768 ? 32767 : -ry;
 }
 
+/* keys and pads are the game's only while its window is in front (a test script needs no focus) */
+static int our_window_focused(void) {
+    static int test = -1;
+    if (test < 0) test = getenv("TESTKEYS") != NULL;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return test || pid == GetCurrentProcessId();
+}
+
+static void poll_wheel(int front);
+
 static DWORD WINAPI sdl_thread(void *ready) {
     thread_name("input");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); /* the window belongs to another thread */
+    wheel_start();
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "[input] SDL_Init failed: %s; keyboard only\n", SDL_GetError());
         SetEvent(ready);
@@ -95,14 +119,24 @@ static DWORD WINAPI sdl_thread(void *ready) {
     for (;;) {
         SDL_Event e;
         for (int wait = 4; SDL_WaitEventTimeout(&e, wait); wait = 0) {
+            wheel_heed_off();
             AcquireSRWLockExclusive(&g_lock);
             if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
-                int i = 0;
+                /* shortcut: a wheel and the first pad are both player 1, so split screen takes a second pad; let the pad
+                 * be player 2 when someone asks for it */
+                int i = wheel_takes(e.gdevice.which) ? 4 : 0;
                 while (i < 4 && g_slot[i].pad) i++;
                 if (i < 4 && (g_slot[i].pad = SDL_OpenGamepad(e.gdevice.which))) {
                     g_slot[i].id = e.gdevice.which;
-                    fprintf(stderr, "[input] port %d: %s\n", i, SDL_GetGamepadName(g_slot[i].pad));
+                    fprintf(stderr, "[input] port %d: %s (%04X:%04X)\n", i, SDL_GetGamepadName(g_slot[i].pad),
+                            SDL_GetGamepadVendor(g_slot[i].pad), SDL_GetGamepadProduct(g_slot[i].pad));
+                    if (device_of(g_slot[i].pad) == DEV_DECK) /* built in: its prompts from the start */
+                        InterlockedExchange(&g_last_device, DEV_DECK);
                 }
+            } else if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which) && !wheel_takes(e.jdevice.which)) {
+                /* a wheel SDL does not know, perhaps: for a report */
+                fprintf(stderr, "[input] also: %s (%04X:%04X), neither a controller nor a known wheel\n", SDL_GetJoystickNameForID(e.jdevice.which),
+                        SDL_GetJoystickVendorForID(e.jdevice.which), SDL_GetJoystickProductForID(e.jdevice.which));
             } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
                 for (int i = 0; i < 4; i++)
                     if (g_slot[i].pad && g_slot[i].id == e.gdevice.which) {
@@ -113,16 +147,30 @@ static DWORD WINAPI sdl_thread(void *ready) {
             } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
                        (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (e.gaxis.value > 16000 || e.gaxis.value < -16000))) {
                 SDL_Gamepad *g = SDL_GetGamepadFromID(e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? e.gbutton.which : e.gaxis.which);
-                if (g) InterlockedExchange(&g_last_device, device_of(g));
+                if (g && our_window_focused()) {
+                    InterlockedExchange(&g_last_device, device_of(g)), g_pad_used = GetTickCount64();
+                    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) forza_skip_splash();
+                    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_MISC1 &&
+                        device_of(g) != DEV_PLAYSTATION)
+                        photo_take(); /* Share, on the Xbox pads that have it (a DualSense's is its microphone) */
+                }
             }
             ReleaseSRWLockExclusive(&g_lock);
         }
+        wheel_heed_off();
         ULONGLONG now = GetTickCount64();
+        int front = our_window_focused();
+        poll_wheel(front);
         AcquireSRWLockExclusive(&g_lock);
         for (int i = 0; i < 4; i++) {
             if (!g_slot[i].pad) continue;
             read_gamepad(g_slot[i].pad, &g_slot[i].state);
-            uint16_t *r = g_slot[i].rumble; /* Xbox rumble lasts until changed; SDL's for a duration */
+            int held = g_slot[i].state.buttons != 0;
+            for (int b = 0; b < 8; b++) held |= g_slot[i].state.analog[b] > 30;
+            if (held) g_pad_used = now; /* as a press: keys Steam's desktop layout sends for it stay the pad's */
+            static const uint16_t still[2];
+            /* Xbox rumble lasts until changed, SDL's for a duration. None behind the crash box: it is a window of ours too */
+            const uint16_t *r = front && !g_teller ? g_slot[i].rumble : still;
             if (r[0] != sent[i][0] || r[1] != sent[i][1] || ((r[0] || r[1]) && now >= resend[i])) {
                 SDL_RumbleGamepad(g_slot[i].pad, r[0], r[1], 1000);
                 sent[i][0] = r[0], sent[i][1] = r[1], resend[i] = now + 500;
@@ -158,14 +206,15 @@ static uint32_t connected_ports(void) {
 /* ---------------- keyboard ---------------- */
 
 enum { IN_LX_NEG, IN_LX_POS, IN_RX_NEG, IN_RX_POS, IN_LT, IN_RT, IN_A, IN_B, IN_X, IN_Y, IN_BLACK, IN_WHITE,
-       IN_START, IN_BACKBTN, IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_RY_NEG, IN_RY_POS };
+       IN_START, IN_BACKBTN, IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_RY_NEG, IN_RY_POS,
+       IN_PHOTO, IN_SHOT /* from here on ours: the game never sees them */ };
 typedef struct {
     const char *key, *label;
     int menu, in, def, alt; /* alt: a second key that is not rebindable (arrows beside WASD and the like) */
 } Binding;
 static const Binding g_bind[] = {
     {"key_accelerate", "ACCELERATE", 0, IN_RT, 'W', VK_UP},
-    {"key_brake", "BRAKE/REVERSE", 0, IN_LT, 'S', VK_DOWN},
+    {"key_brake", "BRAKE", 0, IN_LT, 'S', VK_DOWN},
     {"key_steer_left", "STEER LEFT", 0, IN_LX_NEG, 'A', VK_LEFT},
     {"key_steer_right", "STEER RIGHT", 0, IN_LX_POS, 'D', VK_RIGHT},
     {"key_ebrake", "E-BRAKE", 0, IN_A, VK_SPACE, 0},
@@ -191,6 +240,8 @@ static const Binding g_bind[] = {
     {"key_menu_rt", "RIGHT TRIGGER", 1, IN_RT, VK_NEXT, 0},
     {"key_menu_start", "START BUTTON", 1, IN_START, VK_TAB, 0},
     {"key_menu_backbutton", "BACK BUTTON", 1, IN_BACKBTN, VK_BACK, 0},
+    {"key_photo", "PHOTO MODE", 0, IN_PHOTO, 'P', 0}, /* shown with the driving keys */
+    {"key_screenshot", "SCREENSHOT", 0, IN_SHOT, VK_F9, 0},
 };
 #define NBIND (int)(sizeof g_bind / sizeof g_bind[0])
 
@@ -220,6 +271,7 @@ static int driving_in(uint32_t port, int i) { /* g_bind[i]'s action in controlle
 
 static int g_key[NBIND]; /* as saved */
 static volatile LONG g_capture = -1; /* binding waiting for its new key */
+static ULONGLONG g_capture_until;    /* when the wait gives up */
 static volatile LONG g_rebinds;      /* times a binding changed, for the key prompts (icons.c) */
 static uint8_t g_stale[256];         /* held across a change of set or a capture: ignored until released */
 
@@ -229,6 +281,11 @@ static void load_keys(void) {
     loaded = 1;
     int test = getenv("TESTKEYS") != NULL; /* test scripts press the default keys, whatever the player bound */
     for (int i = 0; i < NBIND; i++) g_key[i] = (test ? g_bind[i].def : cfg_saved(g_bind[i].key, g_bind[i].def)) & 0xFF;
+    /* our own two came in 0.4.0: a key the player had given another job keeps to that, and ours has none until they choose
+     * one. Photo Mode's works in replays only, where the menu keys apply: a driving key on P does not clash */
+    for (int i = 0; i < NBIND && !test; i++)
+        for (int k = 0; k < NBIND && g_bind[i].in >= IN_PHOTO && cfg_saved(g_bind[i].key, -1) < 0; k++)
+            if (k != i && g_key[k] == g_key[i] && (g_bind[i].in == IN_SHOT || g_bind[k].menu)) g_key[i] = 0;
 }
 
 int input_nbindings(int menu) {
@@ -261,13 +318,14 @@ void input_binding_text(int menu, int k, char *t, size_t n) {
         t[0] = 0;
         return;
     }
-    if (g_capture == i) snprintf(name, sizeof name, "PRESS A KEY");
+    if (g_capture == i) snprintf(name, sizeof name, "PRESS KEY");
     else key_name(g_key[i], name, sizeof name);
     snprintf(t, n, "%s: %s", g_bind[i].label, name);
 }
 
 void input_capture(int menu, int k) {
     load_keys();
+    g_capture_until = GetTickCount64() + 5000;
     InterlockedExchange(&g_capture, binding(menu, k));
 }
 
@@ -279,7 +337,7 @@ void input_set_prompts(int v) {
 }
 int input_icon_state(void) {
     if (g_prompts < 0) g_prompts = cfg_saved("prompts", 0);
-    return (g_prompts > 0 && g_prompts <= 4 ? g_prompts - 1 : g_last_device) | g_rebinds << 4;
+    return (g_prompts > 0 && g_prompts <= DEV_DECK + 1 ? g_prompts - 1 : g_last_device) | g_rebinds << 4;
 }
 
 /* a prompt's key cap: the name of the menu key standing in for a button (BTN_*), three characters at most, since
@@ -308,12 +366,6 @@ void icons_key_name(int button, wchar_t *t, int n) {
     key_name(vk, name, sizeof name);
     MultiByteToWideChar(CP_ACP, 0, name, -1, t, n);
     if (wcslen(t) > 3) t[3] = 0;
-}
-
-static int our_window_focused(void) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-    return pid == GetCurrentProcessId();
 }
 
 /* an input at strength v (0-255: an analog button's pressure, a stick's tilt) */
@@ -351,7 +403,10 @@ static int ktrace_input(void) {
  * keyboard is ignored; the game needs no focus then, so a script leaves the desktop to whoever is using it */
 static int g_test2[256]; /* TESTPAD2: keys a script holds for port 1 (vk + 4096 in the file) */
 static int g_testpad0;   /* a pad's buttons a script holds on port 0: 8193 RB, 8194 LB, 8195 R3, 8196 L3, 8197 A,
-                          * 8198 B, 8199 X, 8200 Y, 8201 RT, 8202 LT, 8203 Start */
+                          * 8198 B, 8199 X, 8200 Y, 8201 RT, 8202 LT, 8203 Start,
+                          * 8204-8207 d-pad up, down, left, right; 8208-8211 left stick up, down, left, right,
+                          * 8212-8215 the right one; the mouse (MOUSE LOOK): 8216 its middle button, 8217-8220 moving
+                          * left, right, up, down, 16 counts at each reading */
 static int test_keys(int down[256]) {
     static const char *path;
     static int init, last[256];
@@ -373,7 +428,9 @@ static int test_keys(int down[256]) {
         for (const char *t = text; sscanf(t, "%d%n", &vk, &used) == 1; t += used)
             if (vk > 0 && vk < 256) now[vk] = 1;
             else if (vk > 4096 && vk < 4096 + 256) g_test2[vk - 4096] = 1;
-            else if (vk > 8192 && vk <= 8203) pad0 |= 1 << (vk - 8193);
+            else if (vk > 8192 && vk <= 8215) pad0 |= 1 << (vk - 8193);
+            else if (vk == 8216) look_front();
+            else if (vk > 8216 && vk <= 8220) look_moved(((vk == 8218) - (vk == 8217)) * 16, ((vk == 8220) - (vk == 8219)) * 16);
         g_testpad0 = pad0;
         if (memcmp(now, last, sizeof now) && ktrace_input()) {
             fprintf(stderr, "[input] test keys:");
@@ -387,23 +444,51 @@ static int test_keys(int down[256]) {
     return 1;
 }
 
-static volatile LONG g_pad_capture; /* CONTROLLER BUTTONS, below */
+static volatile LONG g_pad_capture, g_pad_serial; /* CONTROLLER BUTTONS, below */
+
+static int g_down[256]; /* the keys held now, for Photo Mode */
+static int g_photo_key; /* its key was pressed */
+static int g_menu;      /* the menu keys apply, not the driving ones */
 
 /* the keyboard's part of port 0 */
 static void read_keyboard(Pad *p) {
     static int last_menu = -1, last_capture = -1;
+    static LONG last_pad;
     load_keys();
-    int down[256], test = test_keys(down);
-    int menu = forza_menu_open(), capture = g_capture; /* first: it also follows the screens (achievements) */
-    if (!test && !our_window_focused()) return;
+    int *down = g_down, test = test_keys(down);
+    int menu = g_menu = forza_menu_open(); /* first: it also follows the screens (achievements) */
+    if (!menu || GetTickCount64() > g_capture_until) InterlockedExchange(&g_capture, -1);
+    int capture = g_capture, pad = g_pad_serial;
+    if (!our_window_focused()) {
+        last_menu = menu ? -1 : 0; /* on return, keys held wait for their release in a menu, not in a race */
+        memset(g_down, 0, sizeof g_down);
+        return;
+    }
     for (int vk = 8; vk < 256; vk++) {
         if (!test) down[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
         if (!down[vk]) g_stale[vk] = 0;
     }
-    if (menu != last_menu || capture != last_capture) /* keys held now belonged to the other set, or the capture */
+    /* keys held now belonged to the other set or the capture, or chose the row that waits for a controller's button */
+    if (menu != last_menu || capture != last_capture || pad != last_pad)
         for (int vk = 8; vk < 256; vk++) g_stale[vk] |= down[vk];
+    /* with these it is a chord of Windows' or an overlay's (Alt+Tab, Shift+Tab, Win+X), seen here before the window
+     * loses the focus: Tab is Start in the menus, and resumed a paused race (#39). Shift flies faster in Photo Mode */
+    int chord = down[VK_MENU] || down[VK_LWIN] || down[VK_RWIN];
+    if (menu && (chord || down[VK_CONTROL] || (down[VK_SHIFT] && !photo_on())))
+        for (int vk = 8; vk < 256; vk++)
+            if ((vk < VK_SHIFT || vk > VK_MENU) && vk != VK_LWIN && vk != VK_RWIN && (vk < VK_LSHIFT || vk > VK_RMENU))
+                g_stale[vk] |= down[vk];
     if (menu != last_menu && ktrace_input()) fprintf(stderr, "[input] %s keys\n", menu ? "menu" : "driving");
-    last_menu = menu, last_capture = capture;
+    last_menu = menu, last_capture = capture, last_pad = pad;
+    for (int i = 0; i < NBIND; i++) {
+        static uint8_t held[NBIND];
+        int k = g_key[i], now = k && down[k];
+        if (g_bind[i].in < IN_PHOTO) continue;
+        if (now && !held[i] && capture < 0 && !g_stale[k] && !(chord && (k < VK_LSHIFT || k > VK_RMENU))) /* not Alt+F9 */
+            if (g_bind[i].in == IN_SHOT) photo_take();
+            else g_photo_key = 1;
+        held[i] = (uint8_t)now;
+    }
     if (capture >= 0) {
         for (int vk = 8; vk < 256; vk++) /* the plain keys only: Shift/Ctrl/Alt report as their left/right halves */
             if (down[vk] && !g_stale[vk] && vk != VK_SHIFT && vk != VK_CONTROL && vk != VK_MENU && vk != VK_LWIN &&
@@ -417,12 +502,13 @@ static void read_keyboard(Pad *p) {
         return;
     }
     for (int i = 0; i < NBIND; i++) {
-        if (g_bind[i].menu != menu) continue;
+        if (g_bind[i].menu != menu || g_bind[i].in >= IN_PHOTO) continue;
         int k = g_key[i], a = g_bind[i].alt;
         if ((k && down[k] && !g_stale[k]) || (a && down[a] && !g_stale[a])) {
             InterlockedExchange(&g_pad_capture, -1); /* the keyboard gives up a wait for a controller button */
             press(p, menu ? g_bind[i].in : driving_in(0, i));
-            InterlockedExchange(&g_last_device, DEV_KEYBOARD);
+            if (GetTickCount64() - g_pad_used > 500) /* not a key Steam's desktop layout sends for a pad's button */
+                InterlockedExchange(&g_last_device, DEV_KEYBOARD);
         }
     }
 }
@@ -457,6 +543,9 @@ static const char *const g_src_xbox[NSRC] = {"A", "B", "X", "Y", "RB", "LB", "RT
                                              "RS DOWN", "RS LEFT", "RS RIGHT", "D-PAD UP", "D-PAD DOWN", "D-PAD LEFT",
                                              "D-PAD RIGHT", "BACK"};
 static const char *const g_src_ps[S_L3 + 1] = {"CROSS", "CIRCLE", "SQUARE", "TRIANGLE", "R1", "L1", "R2", "L2", "R3", "L3"};
+static const char *const g_src_deck[NSRC] = {"A", "B", "X", "Y", "R1", "L1", "R2", "L2", "R3", "L3", "RS UP", "RS DOWN",
+                                             "RS LEFT", "RS RIGHT", "D-PAD UP", "D-PAD DOWN", "D-PAD LEFT",
+                                             "D-PAD RIGHT", "VIEW"};
 static const int g_src_an[S_R3] = {AN_A, AN_B, AN_X, AN_Y, AN_BLACK, AN_WHITE, AN_RT, AN_LT};
 static const uint16_t g_src_bit[NSRC] = {[S_R3] = XB_RTHUMB, [S_L3] = XB_LTHUMB, [S_UP] = XB_UP, [S_DOWN] = XB_DOWN,
                                          [S_LEFT] = XB_LEFT, [S_RIGHT] = XB_RIGHT, [S_BACK] = XB_BACK};
@@ -467,7 +556,8 @@ static int g_pad_custom = -1;            /* the bindings above apply (else the g
 static volatile LONG g_pad_capture = -1; /* the action waiting for its button */
 static volatile LONG g_pad_serial;       /* captures begun */
 static ULONGLONG g_pad_until;            /* when the wait gives up */
-static uint32_t g_pad_mute[4];           /* sources held when a capture began or ended: unseen until released */
+static uint32_t g_pad_mute[4];           /* sources held when a capture began or ended, or the window came back to a
+                                          * menu: unseen until released */
 
 static int src_value(const Pad *p, int s) { /* 0-255 */
     int t;
@@ -549,6 +639,7 @@ void input_pad_text(int a, char *t, size_t n) {
     const char *name = g_pad_capture == a                         ? "?"
                        : s < 0                                     ? "NONE"
                        : g_last_device == DEV_PLAYSTATION && s <= S_L3 ? g_src_ps[s]
+                       : g_last_device == DEV_DECK                 ? g_src_deck[s]
                                                                       : g_src_xbox[s];
     snprintf(t, n, "%s: %s", g_bind[g_act[a]].label, name);
 }
@@ -565,18 +656,29 @@ void input_pad_reset(void) {
     cfg_save("pad_custom", 0), g_pad_custom = 0;
 }
 
+/* a new press on a controller or a wheel ends a wait for a key: B leaves the page. Not with a key held: it can be the same
+ * press, whose key from Steam's desktop layout was seen first and chose the row */
+static void capture_drop(void) {
+    for (int vk = 8; vk < 256; vk++)
+        if (g_down[vk]) return;
+    InterlockedExchange(&g_capture, -1);
+}
+
 /* while a capture waits, a press on any controller (not held when it began) becomes the action's button; the game
  * sees nothing of the controllers meanwhile. Start, or 5 s, gives up. */
 static void pad_capture(uint32_t port, Pad *p) {
     static LONG seen[4];
+    static uint32_t was[4];
     uint32_t held = src_held(p);
+    if (held & ~was[port]) capture_drop();
+    was[port] = held;
     g_pad_mute[port] &= held;
     int a = g_pad_capture;
     if (a < 0) return;
     if (seen[port] != g_pad_serial) seen[port] = g_pad_serial, g_pad_mute[port] |= held;
     uint32_t fresh = held & ~g_pad_mute[port];
     if (fresh >> S_START & 1 || GetTickCount64() > g_pad_until) InterlockedExchange(&g_pad_capture, -1);
-    else if (fresh) {
+    else if (fresh && a < NACT) { /* else a wheel's control is waited for */
         int s = 0;
         while (!(fresh >> s & 1)) s++;
         if (!pad_custom())
@@ -605,6 +707,118 @@ static void pad_actions(uint32_t port, Pad *p) {
         if (g_pad[a] >= 0) put(p, driving_in(port, g_act[a]), src_value(&raw, g_pad[a]));
 }
 
+/* ---------------- steering wheels (wheel.c) ---------------- */
+
+/* a wheel's button does what a key does, the driving ones in the layout too: g_bind's, by WDO_ */
+static const uint8_t g_wheel_bind[WHEEL_BUTTONS] = {5, 6, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 25};
+const char *input_wheel_key(int b) { return g_bind[g_wheel_bind[b]].key + 4; }
+const char *input_wheel_label(int b) { return g_bind[g_wheel_bind[b]].label; }
+
+/* a wheel's control waits as a controller's button does (g_pad_capture), after those: NACT + control */
+int input_wheel_waiting(void) { return g_pad_capture - NACT; }
+void input_wheel_capture(int control) {
+    input_pad_capture(NACT + control);
+    if (control < WC_BUTTON) g_pad_until += 10000; /* a pedal, down and up */
+}
+
+static void poll_wheel(int front) { /* the input thread */
+    static LONG seen;
+    LONG a = g_pad_capture, serial = g_pad_serial; /* chosen anew, even the same one: one tick without, to begin afresh */
+    AcquireSRWLockShared(&g_lock);
+    uint16_t rumble[2] = {g_slot[0].rumble[0], g_slot[0].rumble[1]};
+    ReleaseSRWLockShared(&g_lock);
+    /* the time limit is a controller button's too: with no controller there, pad_capture never runs */
+    if ((wheel_tick(front, rumble, serial != seen ? -1 : a - NACT) || GetTickCount64() > g_pad_until) && a >= 0)
+        InterlockedCompareExchange(&g_pad_capture, -1, a);
+    seen = serial;
+}
+
+/* its part of port 0. What was held as the menu came or went, or while a control waited, counts once released */
+static void read_wheel(Pad *p) {
+    static uint32_t stale, was;
+    static int last_menu, waited;
+    uint32_t down = wheel_buttons();
+    if (down & ~was) capture_drop();
+    was = down;
+    int waits = g_pad_capture >= 0;
+    stale &= down;
+    if (g_menu != last_menu || waits || waited) stale |= down;
+    last_menu = g_menu, waited = waits;
+    for (int b = 0; b < WHEEL_BUTTONS; b++) {
+        int i = g_wheel_bind[b];
+        if (!((down & ~stale) >> b & 1) || g_bind[i].menu != g_menu) continue;
+        press(p, g_menu ? g_bind[i].in : driving_in(0, i));
+        InterlockedExchange(&g_last_device, DEV_XBOX), g_wheel_used = g_pad_used = GetTickCount64();
+    }
+}
+
+/* ---------------- Photo Mode (photo.c) ---------------- */
+
+static volatile LONG g_photo_help = 1; /* its keys are listed on screen */
+
+static float stick(int16_t v) { /* gentle near the middle: a camera is placed by hand's breadths */
+    float x = v / 32767.0f, a = (x < 0 ? -x : x) - 0.15f;
+    return a <= 0 ? 0 : (x < 0 ? -1 : 1) * (a / 0.85f) * (a / 0.85f);
+}
+
+/* In a replay, its key and the right stick's click open and close it. While it is on, it has every key and button and
+ * the game sees none: any would bring the replay's bar up. p: what the game would get; pad: the controller's part */
+static void photo_input(Pad *p, const Pad *pad) {
+    enum { OPEN = 1, LEAVE = 2, TAKE = 4, HELP = 8 };
+    static int was;
+    int k[256], key = g_photo_key;
+    g_photo_key = 0;
+    if (!forza_replay()) {
+        photo_stop(), was = ~0; /* a button held as a replay starts is no press */
+        return;
+    }
+    for (int vk = 0; vk < 256; vk++) k[vk] = g_down[vk] && !g_stale[vk];
+    int now = (pad->buttons & XB_RTHUMB ? OPEN : 0) | (pad->analog[AN_B] || k[VK_ESCAPE] ? LEAVE : 0) |
+              (pad->analog[AN_A] || k[VK_SPACE] || k[VK_RETURN] ? TAKE : 0) | (pad->analog[AN_Y] || k['H'] ? HELP : 0);
+    int fresh = now & ~was;
+    was = now;
+    if (key || fresh & OPEN || (fresh & LEAVE && photo_on())) {
+        photo_toggle();
+        g_photo_help = 1; /* hidden last time, it still says how to leave */
+        g_pad_mute[0] |= src_held(pad); /* held on: not the game's until pressed again */
+        for (int vk = 8; vk < 256; vk++) g_stale[vk] |= g_down[vk];
+    }
+    p->buttons &= ~XB_RTHUMB;
+    if (!photo_on()) return;
+    if (fresh & TAKE) photo_take();
+    if (fresh & HELP) g_photo_help ^= 1;
+#define KEYS(a, b) (float)(!!k[a] - !!k[b])
+    float fast = g_down[VK_SHIFT] ? 1 : 0.25f;
+    PhotoMove m = {KEYS('W', 'S') * fast + stick(pad->thumb[1]), KEYS('D', 'A') * fast + stick(pad->thumb[0]),
+                   KEYS('E', 'Q') * fast + (pad->analog[AN_RT] - pad->analog[AN_LT]) / 510.0f,
+                   KEYS(VK_RIGHT, VK_LEFT) * 0.6f + stick(pad->thumb[2]), KEYS(VK_UP, VK_DOWN) * 0.6f + stick(pad->thumb[3]),
+                   KEYS('X', 'Z') + (float)(!!(pad->buttons & XB_RIGHT) - !!(pad->buttons & XB_LEFT)),
+                   KEYS('R', 'F') + (pad->analog[AN_BLACK] - pad->analog[AN_WHITE]) / 255.0f, k['C'] || pad->analog[AN_X]};
+#undef KEYS
+    photo_move(&m);
+    memset(p, 0, sizeof *p);
+}
+
+void input_photo_text(int k, char *t, size_t n) { /* the render thread */
+    int dev = input_icon_state() & 15, ps = dev == DEV_PLAYSTATION;
+    char key[32] = "";
+    t[0] = 0;
+    if (!photo_on() ? k || forza_replay() != 2 : !g_photo_help) return;
+    if (g_wheel_used && g_wheel_used == g_pad_used) dev = DEV_KEYBOARD, ps = 0; /* a wheel cannot fly the camera */
+    load_keys();
+    if (g_key[NBIND - 2]) key_name(g_key[NBIND - 2], key, sizeof key);
+    if (!photo_on() && dev == DEV_KEYBOARD && !*key)
+        snprintf(t, n, "Photo Mode: choose its key in Recomp Settings > Driving Keys");
+    else if (!photo_on()) snprintf(t, n, "Photo Mode: %s", dev == DEV_KEYBOARD ? key : ps || dev == DEV_DECK ? "press R3" : "press the right stick");
+    else if (dev == DEV_KEYBOARD)
+        k ? snprintf(t, n, "W A S D: fly (Shift: faster)   Q E: down, up   Arrows: look   R F: zoom   Z X: tilt   C: level")
+          : snprintf(t, n, "Space: take the picture   H: hide this   %s%sEsc: leave", key, *key ? " or " : "");
+    else if (k)
+        snprintf(t, n, "Left stick: fly   %s: down, up   Right stick: look   %s: zoom   D-pad left, right: tilt   %s: level",
+                 ps ? "L2 R2" : "LT RT", ps ? "R1 L1" : "RB LB", ps ? "Square" : "X");
+    else snprintf(t, n, "%s: take the picture   %s: hide this   %s: leave", ps ? "Cross" : "A", ps ? "Triangle" : "Y", ps ? "Circle" : "B");
+}
+
 static void read_pad(uint32_t port, Pad *p) {
     AcquireSRWLockShared(&g_lock);
     int pad = g_slot[port].pad != NULL;
@@ -618,11 +832,17 @@ static void read_pad(uint32_t port, Pad *p) {
         for (int b = 0; b < 10; b++)
             if (g_testpad0 >> b & 1 && an[b] >= 0) p->analog[an[b]] = 255;
         p->buttons |= (g_testpad0 & 4 ? XB_RTHUMB : 0) | (g_testpad0 & 8 ? XB_LTHUMB : 0) |
-                      (g_testpad0 & 1024 ? XB_START : 0);
+                      (g_testpad0 & 1024 ? XB_START : 0) | (g_testpad0 >> 11 & 15); /* XB_UP..XB_RIGHT */
+        for (int b = 0; b < 8; b++) /* sticks, each y before its x: thumb[] has x first */
+            if (g_testpad0 >> (15 + b) & 1) p->thumb[(b / 4 * 2) + (b % 4 < 2)] = b == 0 || b == 3 || b == 4 || b == 7 ? 32767 : -32767;
         pad = 1;
     }
-    if (pad) {
+    if (pad && !our_window_focused()) { /* the window in front has the pads (#39) */
+        memset(p, 0, sizeof *p);
+        g_pad_mute[port] = ~0u;
+    } else if (pad) {
         pad_capture(port, p);
+        if (forza_racing()) g_pad_mute[port] = 0; /* a race takes what is held at once */
         for (int s = 0; s < 32; s++)
             if ((s < NSRC || s == S_START) && g_pad_mute[port] >> s & 1) src_clear(p, s);
         if (forza_racing()) {
@@ -630,7 +850,12 @@ static void read_pad(uint32_t port, Pad *p) {
             else if (shoulders_on()) shoulder_shift(port, p);
         }
     }
-    if (port == 0) read_keyboard(p);
+    if (port == 0) {
+        Pad raw = *p;
+        read_keyboard(p);
+        read_wheel(p);
+        photo_input(p, &raw);
+    } else if (photo_on()) memset(p, 0, sizeof *p);
     if (port == 1 && !g_slot[1].pad && getenv("TESTPAD2")) { /* a script's second player: Enter/Space A, Esc B, arrows,
                                                                  * Tab Start, W/S triggers, A/D steer */
         const int *k = g_test2;

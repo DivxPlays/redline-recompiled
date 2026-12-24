@@ -11,6 +11,162 @@
 - ...
 -->
 
+## 0.4.0 Alpha (2026-12-24)
+
+### New
+- Photo Mode: in a replay, press P or click the right stick. The replay stops, everything drawn over it goes away, and
+  you fly the camera: anywhere within 100 metres of the car, with zoom and tilt. The keys and buttons are listed on screen (H or Y
+  hides them, and they are never in the picture). Leave it, and the replay goes on where it was. It doesn't open during
+  a pit stop.
+- A screenshot key, F9, anywhere in the game. Pictures go to the Redline Recompiled folder in
+  your Pictures, as PNG and without the version number in the corner; Photos in the launcher opens it. With Video
+  mode 1080i and Render scale 4x they are 3840x2160, even on a smaller screen.
+- Your own music: put songs in the music folder beside RedlineLauncher.exe (Music in the launcher opens it). Each folder in
+  it is a soundtrack to choose in Options > Soundtracks or in a race's pause menu; songs outside a folder become "My
+  music". MP3, M4A, AAC, FLAC, WAV and WMA files play; the game looks for new ones when it starts. (#41)
+- Steering wheels (beta), with pedals, buttons and, if you turn it on, force feedback. Plug yours in, then set the pedals
+  once in Recomp Settings > Steering wheel: the game asks you to press each one, so any make should work, separate pedals
+  too. The car steers as it did with the Xbox's own wheels: as far as you turn, at once, without a pad's dead zone and
+  delay.
+  Steering range, a dead zone and what each button does are there as well. Force feedback is experimental and off to
+  start with: begin at 10%. There was no real wheel to try this on, so please tell us how yours does. (#27)
+- Report a problem without typing out the details. When a build or Make 4x textures stops, the launcher shows "Report this
+  problem"; in the game, Report a problem is the last row of Recomp Settings, and Steering wheel has "Tell us how it works".
+  Each opens a GitHub issue in your browser with your version, Windows, graphics card, memory and the end of the log
+  filled in (from the game, your settings too), and your name and folders taken out. Nothing is sent until you submit it there, which takes a free
+  GitHub account.
+- Field of view, in Recomp Settings and the launcher: see 10, 20, 30 or 40% more while driving, from every camera. The
+  mirror and the replays' TV cameras keep their own.
+- Mouse look, in Recomp Settings and the launcher, off to start with: look around with the mouse while you race, from every
+  camera. Let the view swing back to the front by itself, or stay where you leave it; the middle button looks ahead again.
+  Mouse speed and Invert mouse are there too. While it is on, the mouse stays in the game's window during a race; pause or
+  Alt+Tab lets it go. In split screen it is player 1's. (#7)
+- Car detail: High keeps the other cars' badges, mirrors, exhausts and rear windows when they are further away. On the
+  Xbox, they lost them from about 20 metres. A little slower with many cars in view.
+- HDR (experimental), in Recomp Settings and the launcher, off to start with: on a screen with HDR turned on in Windows,
+  the sun on the cars' paint, brake lights and the edges of bright clouds shine brighter than white, as the game always
+  worked them out; the Xbox cut them off at white. HDR brightness sets how bright white text and the picture are, HDR
+  peak the brightest your screen can show; both start on Auto. Screenshots and photos stay ordinary pictures. On
+  other screens nothing changes.
+- Shadow quality: High gives your car's shadow a smooth edge, where a low sun showed steps. It needs Render scale 2x or
+  more.
+- The launcher's Settings have three tabs: Display, Graphics, and Game & sound.
+- A new install starts sharper on a graphics card that is up to it: 1080i with the 16x texture filter, on cards with about
+  4 GB of their own memory or more (Render scale 1x there, 2x from about 6 GB). Other PCs start as before. If you already
+  play, your settings stay as they are. The launcher's main page shows the video mode too.
+
+### Changed
+- The mouse cursor is out of the way in a race, a replay and Photo Mode. In a race it comes back when you pause; it is
+  always there over the window's frame and in other windows.
+- Recomp Settings and Mods react at once: a row changes the moment you press it, and every quick press counts. Each
+  change used to take half a second, and the next half second of presses was lost.
+- After an update, the game prepares the graphics your races have used again while it starts (a few seconds,
+  before the intro; "Preparing graphics: 120 of 196" shows in the corner meanwhile), so the first car select and
+  races after updating don't pause or flicker while it does. This version starts keeping a list of them, so it works
+  from the next update on.
+- The graphics an update leaves behind are cleared from the shader cache (shadercache, beside the game) at start:
+  it had kept every version's (one PC's had gathered 4,100 files, 30 MB, of which it still used 168).
+- Mods is on the game's main menu now, between Achievements and Recomp Settings; it was a page inside Recomp
+  Settings. The main menu's Achievements entry reads "Achievements 10/32" (its "10 of 32" took two lines).
+- A crash report says how much memory was in use (the game's, Windows' and the graphics card's), so a crash from running
+  out can be told from the rest. It also takes your user name out more cleanly (only where it stands as a word of its
+  own, not out of the middle of others), and the log no longer names your driver profile.
+- A key or a controller button skips the start-up screens, so the intro starts about 5 seconds sooner. (#64)
+- Made a 4x texture pack with an earlier version? The launcher's button reads "Update 4x textures" now: it takes the
+  spoilt pictures (below) out of your pack and makes the menu backgrounds again, in a few minutes. What it takes out goes
+  to build\replaced_textures, in case one was your own; delete that folder when you like (about 0.4 GB). (#38)
+- Recomp Settings calls Button prompts "Prompts" and the keys' Brake/Reverse "Brake", so their longest choices fit on the row.
+- Groundwork for Steam Deck and Linux, which are not supported yet: the launcher can't build the game there. The game
+  itself runs better under Proton, and Button prompts has a Steam Deck choice.
+
+### Fixed
+- The game is sharp on screens that Windows enlarges (125%, 150% and so on: most 4K screens and many laptops). It drew a
+  smaller picture, which Windows stretched: 2560x1440 on a 4K screen at 150%. It fills every pixel now, which asks a
+  little more of the graphics card there.
+- FSR 1 works at 480p with Render scale 2x in the window the game first opens. The picture was one line too small for it.
+- A split-screen race no longer writes 60 lines a second to the log, so a crash report from one shows what happened.
+- The window is black, not white, for the moment before the game's first picture.
+- The game's first window always fits on the screen (on a 1080p laptop at 125% it hung over the edge), and so does one last
+  used on another monitor that is scaled differently.
+- The pause menu no longer leaves a thin bright line of the race along the left and top edges of the screen.
+- With Ultrawide on, the other cars switched to their simplest look at half the distance they should. They keep it as
+  long as on a 16:9 screen now.
+- The game no longer stops with "guest heap exhausted" while a race loads, after an evening of racing or a while in
+  the track list. It never gave back the memory of the track previews, races and sounds it was done with, until none
+  was left. Now it does, and 480p gets as much memory as 720p and 1080 have. (#17, #37, #42, #48, #52, #54, #66, #67)
+- Opponents' cars no longer drown out your own. The game turns them down by 3 dB for every opponent you can hear, and
+  Redline Recompiled erased that setting: with four of them near you, they were 12 dB too loud. (#53, #34, #38)
+- Races distort much less when the sound gets busy: everything plays 6 dB quieter, as on the Xbox, which leaves room for
+  many cars at once. You may want to turn your speakers up a little.
+- A buzz on engines, tyres and other effects is gone, and they play at their right speed and pitch (they were 1.5% slow).
+- With Enhanced Audio on, looped sounds repeat without a tiny jump at the seam. (Thanks to mafph, #50)
+- In 720p and 1080i, the TV cameras (replays, after the finish, Drivatar races) no longer turn into a small picture in
+  the top-left corner with streaks over the rest. The blur they are meant to have is there now. (#43)
+- Alt+Tab no longer presses Start in the menus (it could resume a paused race), nor do Shift+Tab, Alt+Enter and the
+  like. A controller no longer drives the game, or rumbles, while another window is in front. (#39)
+- build\redline.exe can be started by itself, from a shortcut or Steam: it finds the game folder you chose in the
+  launcher. If the game's files aren't there, it says what to do instead of offering to report a crash. (#65)
+- The launcher no longer hangs when a build tool's download goes silent (it could wait an hour): after a minute it tries another
+  way, and Cancel works at any time. (#40)
+- When Windows has no memory left for a picture, the game leaves it out for a moment instead of crashing. (#69)
+- A crash report's title is the error itself. It could be an unrelated line that was logged at the same moment.
+- New graphics are prepared about 3 times faster. Each is still prepared only once: the game keeps them.
+- The game no longer stops at start with "D3D11CreateDevice failed (887A0004)" on graphics cards that have Direct3D
+  11 but not its 11.1 level (GeForce 600 and 700 series, many laptop chips): it runs on them now. If the fastest card
+  in a PC can't, it uses Windows' default one. (#31)
+- Make 4x textures runs on graphics cards with less memory: when it runs out, it tries again in smaller pieces (about
+  0.6 GB instead of 2.3, and slower). If that is still too much, it says so; it used to blame Vulkan. A card only just
+  too small could also have left broken textures in the pack without a word. (#32)
+- A sponsor's logo on your car no longer has pieces of other sponsors' logos under it (the paint shop's decals). A car
+  painted before may need its design opened and saved once more. In 1080i, the small pictures of your layers
+  show the right logos too. (#28)
+- With a frame rate above 60, the game no longer freezes, or drops to a frame every second or two, when the graphics
+  card can't keep up (seen on an integrated Radeon at 144). The game now waits for the card, and every picture it
+  finishes is shown. (#51)
+- At 120 and 144, races no longer run in slow motion while the game gets fewer than 30 or 36 frames a second.
+- 4x textures no longer spoil the dials, their needles and small numbers, the button icons and the largest pictures
+  (those stay as on the disc), and menu backgrounds have no fine scratch lines any more. (#38)
+- The launcher says what is really wrong: a disc image that was cut short in copying is "incomplete" (it was "not the
+  right disc"), and a folder Windows won't let it write in, such as Program Files, is named as such with what to do.
+- A game folder left half-unpacked, by a full drive or a closed launcher, is completed by the next Build. It counted as
+  finished, and the build or the game then failed. Files the build itself left half-written are made again too.
+- A download that stops halfway is tried again instead of being taken for complete; when it keeps failing, the launcher
+  says so in plain words.
+- Make 4x textures stops when the game's folder is gone (a drive that isn't connected) instead of finishing with nothing.
+  A texture it was writing when you pressed Cancel is made again the next time; it could stay missing for good.
+- Long rows in Recomp Settings and Mods (Shift on shoulders, Rumble strength, Achievement sound, a mod's long name) stay
+  on their line; their ON or OFF used to land on the row below.
+- The launcher shows the whole error when a build step fails: the start of the line could be missing. A step that ends
+  without a word (a virus scanner, a crash) is said to have done so, instead of showing the last good line as the error.
+- Dropping another disc image on the launcher's "The build stopped" page no longer leaves the log over the buttons, and a
+  failed Make 4x textures no longer stays on screen after a Rebuild or once you choose another copy.
+- Accented letters in folder names show properly in the launcher.
+- Sound comes back by itself when your headset or speakers are unplugged, reconnected or given other settings in Windows,
+  and it follows when you pick another output device. It used to stay silent until the next start. (An idea from mafph, #80)
+- With DLSS or FSR 3, lettering stays sharp and still over a moving picture: the race clock no longer smears, and the results,
+  the pre-race menu and the showroom's menus no longer shimmer at their edges. It is drawn at your window's own size now.
+- With DLSS or FSR 3, menus after a race or the showroom no longer flicker, a video played after one no longer risks
+  standing still, and split screen uses FSR 1: player 1's half was blurry or ragged at speed.
+- With DLSS or FSR 3, the game no longer risks freezing for good as a race starts, while new graphics are still being
+  prepared.
+- If the graphics driver restarts or is updated while you play, the game stops and says so instead of going on behind a
+  frozen picture. A few rare errors that closed it without a word show the crash message too.
+- A mod that changes a file the game checks itself (a track's QuickPreview1.xb2, or mega, megaxpr, ui_ntsc or cars.ca2 in
+  media\cabs) no longer stops the game: the disc's file is used, and the log says so.
+- Recomp Settings > Driving Keys and Menu Keys: a row waiting for a key gives up after 5 seconds, or when you press a
+  button, instead of taking the next key you press later.
+- Updating always builds the new version, also when your last build is newer than the release's files (it could stop with
+  "zig c++ failed" every time).
+- From the next update on, unzipping it while the launcher is open no longer leaves the launcher asking to Update for
+  ever: it says to close it and unzip the update again.
+- The launcher's window fits the screen when it opens: at 1080p and 150% its bottom row was behind the taskbar.
+- In a folder whose name has letters the PC's language settings lack, the launcher says so at once instead of blaming a
+  download. A disc of another edition, such as World, is no longer called damaged.
+- Cancelling Make 4x textures no longer leaves its pictures in Windows' temporary folder, and cancelling a build while it
+  copies the DLSS or FSR files no longer leaves a broken one behind.
+- The launcher's What's new scrolls (mouse wheel, or up and down on the keyboard or a controller), so a long list
+  of changes can be read to the end. (#29)
+
 ## 0.3.0 Alpha (2026-11-12)
 
 ### New

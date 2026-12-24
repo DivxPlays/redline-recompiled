@@ -1,25 +1,22 @@
 /* Loader: reserve guest memory, map Forza.xbe, wire up the kernel, and jump to the entry point. */
 #include <windows.h>
 #include <dbghelp.h>
-#include <shellapi.h>
-#include <shlwapi.h>
-#include <ctype.h>
+#include <psapi.h>
 #include <io.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "report.h"
 #include "version.h"
+#include "wheel.h"
 #include "xbox.h"
 
 #pragma comment(lib, "dbghelp.lib")
-#pragma comment(lib, "shell32.lib") /* report_crash: the browser */
-#pragma comment(lib, "shlwapi.lib") /* StrStrIA */
 #pragma comment(lib, "winmm.lib") /* timeBeginPeriod */
 
 XbeInfo g_xbe;
-uint32_t g_ram_end = 0x08000000u;
 static uint32_t g_heap_top = GUEST_HEAP_BASE, g_kernel_top = KERNEL_BASE;
 static char g_root[MAX_PATH];
 
@@ -344,8 +341,11 @@ static void guest_line_of(DWORD64 rip) {
         if (c && strlen(c) > 12 && isxdigit((unsigned char)c[3]) && c[11] == ' ') snprintf(last, sizeof last, "%s", c);
     }
     if (f) fclose(f);
-    fprintf(stderr, "  at %s:%lu, guest %s", line.FileName, line.LineNumber, last[0] ? last : "(no guest comment)\n");
+    const char *base = strrchr(line.FileName, '\\'); /* not its folder: the one it was built in, which may have moved since */
+    fprintf(stderr, "  at %s:%lu, guest %s", base ? base + 1 : line.FileName, line.LineNumber, last[0] ? last : "(no guest comment)\n");
 }
+
+static volatile LONG g_measuring; /* the thread in log_memory, or 0 */
 
 static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e) {
     EXCEPTION_RECORD *r = e->ExceptionRecord;
@@ -387,10 +387,19 @@ static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e) {
     }
     if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         uint8_t *p = (uint8_t *)r->ExceptionInformation[1];
+        HMODULE m = NULL;
+        if (g_measuring == (LONG)GetCurrentThreadId()) fatal_exit(4); /* log_memory failed too: the first error is the news */
         if (p >= g_mem && p < g_mem + 0x100000000ull)
             fprintf(stderr, "guest memory %s at guest address %08X (unmapped) in function %08X\n",
                     r->ExceptionInformation[0] ? "write" : "read", (uint32_t)(p - g_mem), t_ctx ? t_ctx->last_fn : 0);
-        else
+        else if (GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") &&
+                 GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                    (LPCSTR)e->ContextRecord->Rip, &m) &&
+                 m != GetModuleHandleA(NULL) && m != GetModuleHandleA("forza_recomp.dll")) {
+            return EXCEPTION_CONTINUE_SEARCH; /* another module's fault, which it may catch itself (Wine's ntdll does:
+                                               * the Deck stopped at boot on one); on_unhandled if nothing does. Not on
+                                               * Windows, which ends the game without it when it can't unwind the stack */
+        } else
             fprintf(stderr, "host access violation at %p\n", p);
         guest_line_of(e->ContextRecord->Rip);
         /* heuristic backtrace: values on the guest stack that point into the image; only from a stack in RAM, as a
@@ -413,85 +422,92 @@ static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-/* s with every `what` (any case) replaced by `with`, in place */
-static void replace_all(char *s, size_t cap, const char *what, const char *with) {
-    size_t wl = what ? strlen(what) : 0, nl = strlen(with);
-    if (wl < 3) return; /* nothing worth hiding, and a short one would hit ordinary words */
-    for (char *p = s; (p = StrStrIA(p, what)) != NULL; p += nl) {
-        if (strlen(s) - wl + nl >= cap) return;
-        memmove(p + nl, p + wl, strlen(p + wl) + 1);
-        memcpy(p, with, nl);
-    }
+/* the port's folder: the exe is in its build\ */
+static void port_dir(char *out) {
+    if (!GetModuleFileNameA(NULL, out, MAX_PATH)) *out = 0;
+    for (int i = 0; i < 2 && strrchr(out, '\\'); i++) *strrchr(out, '\\') = 0;
 }
 
-/* GitHub's new-issue page in the browser, filled in from this crash: what the box said, the version, Windows, the
- * game's video settings and the end of the log, with the player's user name, PC name and folders taken out. Nothing
- * is sent: the page is the player's to submit or not. CRASHREPORT_FILE=<path> writes the address there instead
- * (tests). */
-static void report_crash(const char *why, const char *tail) {
-    static char body[6000], url[20000];
-    char port[MAX_PATH] = "";
-    if (GetModuleFileNameA(NULL, port, MAX_PATH)) { /* the port's folder: the exe is in its build\ */
-        for (int i = 0; i < 2 && strrchr(port, '\\'); i++) *strrchr(port, '\\') = 0;
-    }
-    RTL_OSVERSIONINFOW os = {sizeof os};
-    LONG(WINAPI * rtl_version)(RTL_OSVERSIONINFOW *) =
-        (LONG(WINAPI *)(RTL_OSVERSIONINFOW *))GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion");
-    if (rtl_version) rtl_version(&os);
-    const char *t = tail;
-    for (int lines = 0, i = (int)strlen(tail) - 1; i > 0; i--) /* the last 30 lines at most */
-        if (tail[i] == '\n' && ++lines == 30) {
-            t = tail + i + 1;
-            break;
-        }
-    if (strlen(t) > 2200) t += strlen(t) - 2200;
+/* where the log is: stderr's file (the launcher's build\redline.log, a script's or our own), "" for none */
+static const char *log_path(void) {
+    static char path[MAX_PATH];
+    DWORD n = GetFinalPathNameByHandleA(GetStdHandle(STD_ERROR_HANDLE), path, MAX_PATH, 0);
+    return n && n < MAX_PATH ? path + (strncmp(path, "\\\\?\\", 4) ? 0 : 4) : "";
+}
+
+/* a report from the game (report.h): what asks for the player's own words, the error if one stopped the game, then the
+ * version, the PC, the settings they changed, what is plugged in and the end of the log */
+static void report_game(const char *title, const char *asks, const char *error) {
+    static const char *const plugged[] = {"[wheel]", "[input] port", "[input] also", NULL};
+    static char body[9000], log[REPORT_LOG], devices[1200], ini[4096], settings[1200]; /* the rest is the log's */
+    char port[MAX_PATH], pc[700];
+    const char *const folders[] = {port, "<port>", g_root, "<game>", NULL};
+    port_dir(port);
+    report_pc(pc, sizeof pc);
+    report_log(log_path(), plugged, devices, sizeof devices);
+    report_log(log_path(), NULL, log, sizeof log);
+    size_t n = 0;
+    const char *more = "";
+    GetPrivateProfileSectionA("recomp", ini, sizeof ini, ini_path());
+    for (const char *s = ini; *s; s += strlen(s) + 1) /* key=value */
+        if (!strncmp(s, "window_", 7) || strstr(s, "_dev=")) continue;
+        else if (n + strlen(s) + 2 < sizeof settings) n += sprintf(settings + n, " %s", s);
+        else more = " ...";
     snprintf(body, sizeof body,
-             "**What were you doing?** (a menu, a race: which track and car)\n\n\n"
-             "**The error:** %s\n\n**Version:** " RECOMP_NAME " " RECOMP_VERSION "\n**Windows:** %lu.%lu.%lu\n"
-             "**Settings:** video mode %d, render scale %d, upscaler %d, ultrawide %d, widescreen %d\n\n"
-             "**The end of the log** (build\\redline.log):\n```\n%s\n```\n",
-             why, os.dwMajorVersion, os.dwMinorVersion, os.dwBuildNumber, cfg_video_lines(),
-             cfg_get("RENDERSCALE", "renderscale", 2), cfg_get("FSR", "fsr", 1), cfg_get("ULTRAWIDE", "ultrawide", 0),
-             cfg_widescreen(), t);
-    char title[200];
-    snprintf(title, sizeof title, "Crash: %.120s", why);
-    for (int k = 0; k < 2; k++) { /* folders first (the port's may be in the profile), then what is left of the names */
-        char *s = k ? title : body;
-        size_t cap = k ? sizeof title : sizeof body;
-        replace_all(s, cap, port, "<port>");
-        replace_all(s, cap, g_root, "<game>");
-        replace_all(s, cap, getenv("USERPROFILE"), "<home>");
-        replace_all(s, cap, getenv("USERNAME"), "<user>");
-        replace_all(s, cap, getenv("COMPUTERNAME"), "<pc>");
-    }
-    if (strlen(title) > 90) strcpy(title + 87, "...");
-    char *u = url + sprintf(url, "https://github.com/DivxPlays/redline-recompiled/issues/new?labels=bug&title=");
-    for (int part = 0; part < 2; part++) { /* percent-encoded, as UTF-8 bytes */
-        for (const unsigned char *c = (const unsigned char *)(part ? body : title); *c && u < url + sizeof url - 8; c++)
-            u += isalnum(*c) || strchr("-_.~", *c) ? sprintf(u, "%c", *c) : sprintf(u, "%%%02X", *c);
-        if (!part) u += sprintf(u, "&body=");
-    }
-    const char *file = getenv("CRASHREPORT_FILE");
-    if (file) {
-        FILE *f = fopen(file, "w");
-        if (f) fputs(url, f), fclose(f);
-    } else {
-        ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
-    }
+             "%s\n\n\n%s%s%s%s**Settings changed:**%s%s (this run: %d lines, widescreen %d)\n%s%s%s\n**The end of the log** (build\\redline.log):\n", asks,
+             error ? "**The error:** `" : "", error ? error : "", error ? "`\n\n" : "", pc, n ? settings : " none", more,
+             cfg_video_lines(), cfg_widescreen(), /* the game keeps those it started with */
+             *devices ? "**Plugged in:**\n```\n" : "**Plugged in:** no controller or wheel\n", devices, *devices ? "```\n" : "");
+    report_open(title, body, log, folders);
 }
 
-/* The game stops on an error: tell the player why (the log's last report: stderr is a file, the launcher's
- * build\redline.log, a script's or our own) and where the log is, and offer to report it (report_crash). A test
- * script (TESTKEYS) gets no box. */
+static DWORD WINAPI problem_thread(void *wheel) {
+    if (wheel) report_game("Wheel: ", "**How does your wheel work here?** (its make and model, and what works and what doesn't: "
+                           "steering, pedals, buttons, force feedback)", NULL);
+    else report_game("", "**What went wrong?** (where in the game, what you saw, and what you expected)", NULL);
+    return 0;
+}
+/* Recomp Settings > REPORT A PROBLEM, and the wheel's; the browser may take a second to open, so not on the game's thread */
+void report_problem(int wheel) {
+    HANDLE t = CreateThread(NULL, 0, problem_thread, (void *)(INT_PTR)wheel, 0, NULL);
+    if (t) CloseHandle(t);
+}
+
+/* how full each memory that can run out is (of Windows' and the RAM, what is left), for the log and so for the crash
+ * report. Indented: the last line that is not is taken for the error */
+static void log_memory(void) {
+    uint32_t live, top, gaps, largest;
+    uint64_t card = 0, card_max = 0;
+    MEMORYSTATUSEX pc = {sizeof pc};
+    PROCESS_MEMORY_COUNTERS_EX own = {sizeof own};
+    guest_heap_stats(&live, &top, &gaps, &largest);
+    GlobalMemoryStatusEx(&pc);
+    K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&own, sizeof own);
+    render_memory(&card, &card_max);
+    fprintf(stderr, "  memory in MB: the game's %u of %u (top %u, largest gap %u), kernel area %u of %u; this program %llu; "
+                    "Windows %llu of %llu left, RAM %llu of %llu left; graphics card %llu of %llu\n",
+            live >> 20, GUEST_RAM_END >> 20, top >> 20, largest >> 20, (g_kernel_top - KERNEL_BASE) >> 20, KERNEL_SIZE >> 20,
+            own.PrivateUsage >> 20, pc.ullAvailPageFile >> 20, pc.ullTotalPageFile >> 20, pc.ullAvailPhys >> 20,
+            pc.ullTotalPhys >> 20, card >> 20, card_max >> 20);
+}
+
+/* The game stops on an error: tell the player why (the log's last line that is not a detail, indented, or another
+ * thread's news, which starts with a [tag]; so no error may) and where the log is, and offer to report it. A test
+ * script gets no box: TESTKEYS just ends, CRASHREPORT_FILE reports at once. */
+volatile long g_teller;
 void fatal_exit(int code) {
-    static volatile LONG once;
+    LONG me = (LONG)GetCurrentThreadId(), first = InterlockedCompareExchange(&g_teller, me, 0);
+    if (first && first != me) Sleep(INFINITE); /* another thread is already telling */
+    if (!first) {
+        g_measuring = me;
+        wheel_off(); /* its force would go on behind the message */
+        log_memory();
+    }
+    g_measuring = 0; /* or that failed too: go on without */
     fflush(stderr);
-    if (InterlockedExchange(&once, 1)) Sleep(INFINITE); /* another thread is already telling */
     if (!getenv("TESTKEYS")) {
-        char path[MAX_PATH] = "", why[400] = "", msg[1400];
-        static char whole[4097]; /* the tail as it was, for the report (strtok cuts up the other) */
-        DWORD n = GetFinalPathNameByHandleA(GetStdHandle(STD_ERROR_HANDLE), path, MAX_PATH, 0);
-        const char *log = n && n < MAX_PATH ? path + (strncmp(path, "\\\\?\\", 4) ? 0 : 4) : "";
+        char why[400] = "", msg[1400], title[420];
+        const char *log = log_path();
         HANDLE f = *log ? CreateFileA(log, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                                       OPEN_EXISTING, 0, NULL)
                         : INVALID_HANDLE_VALUE;
@@ -499,21 +515,25 @@ void fatal_exit(int code) {
             static char tail[4097];
             LARGE_INTEGER size;
             DWORD got = 0;
-            if (GetFileSizeEx(f, &size) && size.QuadPart > 4096) SetFilePointer(f, -4096, NULL, FILE_END);
+            int cut = GetFileSizeEx(f, &size) && size.QuadPart > 4096;
+            if (cut) SetFilePointer(f, -4096, NULL, FILE_END);
             ReadFile(f, tail, 4096, &got, NULL);
             CloseHandle(f);
             tail[got] = 0;
-            memcpy(whole, tail, got + 1);
+            if (cut) tail[0] = '['; /* a line's end, which may have lost its tag */
             for (char *line = strtok(tail, "\r\n"); line; line = strtok(NULL, "\r\n"))
-                if (*line != ' ' && *line != '\t') snprintf(why, sizeof why, "%s", line); /* a report, not its detail */
+                if (!strchr(" \t[", *line)) snprintf(why, sizeof why, "%s", line);
         }
         snprintf(msg, sizeof msg,
                  "The game stopped because of an error:\n\n%s\n\n%s%s\n\nReport this crash on GitHub? It opens a new "
-                 "issue in your browser, filled in with the version, your Windows version and the end of the log "
-                 "(your user name and folders taken out). Nothing is sent unless you submit it there.",
+                 "issue in your browser, filled in with the version, Windows, your graphics card and memory, your settings "
+                 "and the end of the log (your user name and folders taken out). Nothing is sent unless you submit it there.",
                  *why ? why : "(no details)", *log ? "The whole log is in " : "", log);
-        if (MessageBoxA(NULL, msg, RECOMP_NAME, MB_ICONERROR | MB_YESNO | MB_TOPMOST | MB_SETFOREGROUND) == IDYES)
-            report_crash(*why ? why : "(no details)", whole);
+        if (getenv("CRASHREPORT_FILE") ||
+            MessageBoxA(NULL, msg, RECOMP_NAME, MB_ICONERROR | MB_YESNO | MB_TOPMOST | MB_SETFOREGROUND) == IDYES) {
+            snprintf(title, sizeof title, "Crash: %s", *why ? why : "(no details)");
+            report_game(title, "**What were you doing?** (a menu, a race: which track and car)", title + 7);
+        }
     }
     ExitProcess(code);
 }
@@ -524,7 +544,21 @@ static void on_abort(int sig) {
 }
 
 static LONG CALLBACK on_unhandled(EXCEPTION_POINTERS *e) {
-    fprintf(stderr, "host exception %08lX at %p\n", e->ExceptionRecord->ExceptionCode, e->ExceptionRecord->ExceptionAddress);
+    fprintf(stderr, "host exception %08lX at %p, thread %lu (%s)\n", e->ExceptionRecord->ExceptionCode,
+            e->ExceptionRecord->ExceptionAddress, GetCurrentThreadId(), t_ctx ? "guest" : "host");
+    CONTEXT c = *e->ContextRecord; /* each frame's module and offset, or its lifted line, unwound by the x64 unwind data */
+    for (int i = 0; i < 12 && c.Rip; i++) {
+        guest_line_of(c.Rip);
+        DWORD64 base;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+        if (!f) { /* a leaf: the return address is on top */
+            c.Rip = *(DWORD64 *)c.Rsp, c.Rsp += 8;
+            continue;
+        }
+        void *handler;
+        DWORD64 frame;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &handler, &frame, NULL);
+    }
     fatal_exit(4);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -545,20 +579,43 @@ static void log_to_file(void) {
     SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr))); /* for fatal_exit */
 }
 
+/* the game folder the launcher would give (its game_dir): the one chosen there, or game\ for a disc image */
+static void launcher_game(void) {
+    char port[MAX_PATH], ini[MAX_PATH + 16];
+    port_dir(port);
+    snprintf(ini, sizeof ini, "%s\\launcher.ini", port);
+    GetPrivateProfileStringA("launcher", "game", "", g_root, MAX_PATH, ini);
+    const char *dot = strrchr(g_root, '.');
+    if (!*g_root || (dot && !_stricmp(dot, ".iso"))) snprintf(g_root, sizeof g_root, "%s\\game", port);
+}
+
+static int no_xbe(char *xbe) {
+    snprintf(xbe, MAX_PATH, "%s\\Forza.xbe", g_root);
+    return GetFileAttributesA(xbe) == INVALID_FILE_ATTRIBUTES;
+}
+
 int main(int argc, char **argv) {
+    /* sizes in the screen's own pixels: else Windows enlarges a smaller picture on a screen set to 125% or more */
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     log_to_file();
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     signal(SIGABRT, on_abort);
     SetUnhandledExceptionFilter(on_unhandled);
-    const char *game = argc > 1 ? argv[1] : "game";
-    if (!GetFullPathNameA(game, MAX_PATH, g_root, NULL)) return 1;
+    const char *arg = argc > 1 && *argv[1] ? argv[1] : NULL;
+    if (!GetFullPathNameA(arg ? arg : "game", MAX_PATH, g_root, NULL)) return 1;
     char xbe[MAX_PATH];
-    snprintf(xbe, sizeof xbe, "%s\\Forza.xbe", g_root);
+    int missing = no_xbe(xbe);
+    if (missing && !arg) launcher_game(), missing = no_xbe(xbe); /* a double click, a shortcut, Steam: any folder (#65) */
+    if (missing) { /* not a crash, so no offer to report it */
+        char msg[MAX_PATH + 300];
+        fprintf(stderr, "no game files: cannot find %s\n", xbe);
+        snprintf(msg, sizeof msg, "The game's files are not here:\n\n%s\n\nStart RedlineLauncher.exe and choose your Forza "
+                 "Motorsport disc image or game folder. Then press Build, or Rebuild at the bottom if the game was built "
+                 "before.", xbe);
+        if (!getenv("TESTKEYS")) MessageBoxA(NULL, msg, RECOMP_NAME, MB_ICONERROR | MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
+        return 1;
+    }
 
-    /* 1080's back buffers take ~25 MB more than 128 MiB leaves a race, and 720p ran out after a few races too
-     * (GitHub #17); the write-combined alias of RAM must end below the NV2A registers (WC_ALIAS + RAM <= NV2A_BASE,
-     * so 208 MiB at most) */
-    if (cfg_video_lines() >= 720) g_ram_end = 0x0C000000u;
     g_mem = VirtualAlloc2(GetCurrentProcess(), NULL, 0x100000000ull, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                           PAGE_NOACCESS, NULL, 0);
     g_ram = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, GUEST_RAM_END, NULL);

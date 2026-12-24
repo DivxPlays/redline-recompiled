@@ -47,7 +47,7 @@ def main():
         os.remove(stop)
     with open(os.path.join(REC, name + ".log"), "w") as game_log, open(os.path.join(REC, name + ".ffmpeg.log"), "w") as log:
         game = subprocess.Popen([EXE, os.path.join(ROOT, "game")], cwd=os.path.dirname(EXE), stdout=game_log,
-                                stderr=game_log)
+                                stderr=game_log, env=dict(os.environ, HDR="0"))  # 8-bit capture: an HDR window clips
         for _ in range(30):  # until its window is up: ffmpeg gives up at once while there is none
             ffmpeg = capture(found[0], out, log)
             try:

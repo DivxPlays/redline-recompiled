@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 void *msvc_new(unsigned long long n) __asm__("??2@YAPEAX_K@Z");
@@ -13,21 +14,26 @@ void msvc_delete(void *p) __asm__("??3@YAXPEAX@Z");
 void msvc_xlength_error(const char *what) __asm__("?_Xlength_error@std@@YAXPEBD@Z");
 void msvc_xbad_alloc(void) __asm__("?_Xbad_alloc@std@@YAXXZ");
 
+static void stop(const char *why) { /* with a line of its own, for the crash box */
+    fprintf(stderr, "NVIDIA's NGX library stopped: %s\n", why);
+    abort();
+}
+
 void *msvc_new(unsigned long long n) {
     void *p = malloc(n ? n : 1);
     if (!p) msvc_xbad_alloc();
     return p;
 }
 void msvc_delete(void *p) { free(p); }
-void msvc_xlength_error(const char *what) { (void)what; abort(); } /* the library would have thrown: nothing catches */
-void msvc_xbad_alloc(void) { abort(); }
+void msvc_xlength_error(const char *what) { stop(what); } /* the library would have thrown: nothing catches */
+void msvc_xbad_alloc(void) { stop("out of memory"); }
 
 int _fltused = 0x9875;
 
 /* /GS: a cookie the library's functions check on return; a mismatch is a stack overrun */
 uintptr_t __security_cookie = 0x00002B992DDFA232ull;
 void __security_check_cookie(uintptr_t cookie) {
-    if (cookie != __security_cookie) abort();
+    if (cookie != __security_cookie) stop("stack overrun");
 }
 /* the unwind handlers /GS functions name: only exceptions unwinding through the library reach them, and it throws
  * none we would catch, so they pass them on */

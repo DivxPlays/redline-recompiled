@@ -21,7 +21,7 @@ from concurrent.futures import ProcessPoolExecutor
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from texpack import back_project  # noqa: E402
+from texpack import back_project, esrgan  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 W, H = 1920, 1440
@@ -37,8 +37,8 @@ def finish(job):
     os.remove(up)
 
 
-def run(cmd, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         sys.exit(f"{os.path.basename(cmd[0])} failed:\n{r.stderr[-2000:]}")
     return r
@@ -63,8 +63,7 @@ def video(args, bik, out, pool):
         for f in frames[i:i + CHUNK]:
             os.link(os.path.join(src, f), os.path.join(part, f))
         # saving the 4x PNGs is the slow part at this size: eight threads for it
-        cmd = [args.esrgan, "-i", part, "-o", up, "-n", "realesrgan-x4plus", "-f", "png", "-j", "2:2:8"]
-        run(cmd, cwd=os.path.dirname(args.esrgan))
+        esrgan(args.esrgan, part, up, jobs="2:2:8")
         list(pool.map(finish, [(os.path.join(src, f), os.path.join(up, f), os.path.join(done, f[:-4] + ".jpg"))
                                for f in frames[i:i + CHUNK]], chunksize=8))
         print(f"  {min(i + CHUNK, len(frames))}/{len(frames)}", flush=True)

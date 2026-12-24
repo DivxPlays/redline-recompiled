@@ -255,7 +255,9 @@ def main(xbe, out):
           f"unresolved indirect jmp/call sites: {sum(len(f['unresolved_indirect']) for f in funcs.values())}")
     print("functions per section:", dict(by_section.most_common()))
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    json.dump([funcs[k] for k in sorted(funcs)], open(out, "w"))
+    with open(out + ".part", "w") as f:  # whole or not at all: the launcher makes it only when it is not there
+        json.dump([funcs[k] for k in sorted(funcs)], f)
+    os.replace(out + ".part", out)
 
 
 if __name__ == "__main__":

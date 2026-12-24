@@ -182,6 +182,7 @@ int texture_decode(const TexDesc *t, TexImage *img) {
                 img->pitch[s] = soft ? lw * 4 : bw * bs;
                 img->slice[s] = soft ? lw * lh * 4 : bw * bh * bs;
                 img->level[s] = malloc(img->slice[s] * ld);
+                if (!img->level[s]) goto oom;
                 for (uint32_t z = 0; z < ld; z++)
                     for (uint32_t b = 0; b < bw * bh; b++) {
                         const uint8_t *blk = src + (((z / group) * bw * bh + b) * group + z % group) * bs;
@@ -199,6 +200,7 @@ int texture_decode(const TexDesc *t, TexImage *img) {
                 continue;
             }
             uint32_t *dst = malloc(lw * lh * ld * 4);
+            if (!dst) goto oom;
             img->level[s] = (uint8_t *)dst;
             img->pitch[s] = lw * 4;
             img->slice[s] = lw * lh * 4;
@@ -224,6 +226,11 @@ int texture_decode(const TexDesc *t, TexImage *img) {
         }
     }
     return 1;
+oom:; /* Windows has no memory left: black this frame, decoded again at its next use (#69) */
+    static int told;
+    if (!told++) fprintf(stderr, "[render] out of memory for a %ux%u texture: left out\n", w, h);
+    texture_free(img);
+    return 0;
 }
 
 /* level 0 of a decoded texture as BGRA (out: width * height) */

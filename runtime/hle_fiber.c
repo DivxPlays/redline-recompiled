@@ -32,6 +32,7 @@ static struct Fiber {
     uint32_t start, param;
     uint32_t seh;  /* fs:[0], the exception-registration chain, which XAPI switches with the fiber */
     uint32_t obj;  /* the guest fiber object */
+    uint32_t mem;  /* CreateFiber: the guest block its stack is in */
 } g_fibers[MAX_FIBERS];
 
 static struct Fiber *fiber_of(uint32_t obj) {
@@ -85,8 +86,9 @@ void hle_CreateFiber(X86Ctx *c) {
     uint32_t size = ARG(0) ? ARG(0) : M32(g_xbe.base + 0x130);
     size = (size < 0x3000 ? 0x3000 : size + 0xFFF) & ~0xFFFu;
     /* a page of slack below the stack limit, where MmCreateKernelStack's guard page would be */
-    uint32_t top = guest_alloc(size + 0x1000, 16) + size + 0x1000, obj = top - 16;
+    uint32_t mem = guest_alloc(size + 0x1000, 16), top = mem + size + 0x1000, obj = top - 16;
     struct Fiber *f = new_fiber(obj, ARG(2), top, top - size);
+    f->mem = mem;
     f->start = ARG(1);
     f->regs = *c;
     f->regs.esp = obj - 16; /* the routine's frame starts just below the object */
@@ -94,7 +96,7 @@ void hle_CreateFiber(X86Ctx *c) {
     f->host = CreateFiber(1 << 20, fiber_main, f); /* lifted code nests deeply on the host stack */
     if (flog()) fprintf(stderr, "[fiber] create %08X start %08X param %08X stack %08X..%08X\n", obj, f->start, f->param,
                         top - size, top);
-    if (!f->host) memset(f, 0, sizeof *f);
+    if (!f->host) guest_free(mem), memset(f, 0, sizeof *f);
     ret(c, f->host ? obj : 0, 3);
 }
 
@@ -121,7 +123,8 @@ void hle_DeleteFiber(X86Ctx *c) {
     struct Fiber *f = fiber_of(ARG(0));
     if (f && f->start) {
         DeleteFiber(f->host);
-        memset(f, 0, sizeof *f); /* shortcut: its guest stack is never reused (the bump heap does not free) */
+        guest_free(f->mem);
+        memset(f, 0, sizeof *f);
     }
     ret(c, 0, 1);
 }

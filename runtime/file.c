@@ -127,6 +127,18 @@ static const char *mod_key(int i) { /* mod_<name>, with anything but letters and
     return k;
 }
 
+/* 37 files the game checks against hashes in its own exe (each track's QuickPreview1.xb2, media\cabs' mega, megaxpr,
+ * ui_ntsc and cars.ca2): a changed one stops it on the Xbox's dirty-disc screen. Section BKGDINST names them, as D:\... */
+static int game_checks(const char *rel) {
+    for (uint32_t n = M32(g_xbe.base + 0x11C), s = M32(g_xbe.base + 0x120); n--; s += 0x38) {
+        if (strcmp((char *)g_mem + M32(s + 0x14), "BKGDINST")) continue;
+        const char *p = (char *)g_mem + M32(s + 4), *end = p + M32(s + 0x10) - strlen(rel) - 2;
+        for (; p < end; p++)
+            if (p[0] == 'D' && p[1] == ':' && !_stricmp(p + 2, rel)) return 1;
+    }
+    return 0;
+}
+
 static void mods_init(void) {
     if (g_nmods >= 0) return;
     g_nmods = 0;
@@ -156,7 +168,10 @@ static void mods_init(void) {
     qsort(g_modfiles, g_nmodfiles, sizeof *g_modfiles, modfile_cmp);
     int n = 0; /* one per path: the first mod's */
     for (int i = 0; i < g_nmodfiles; i++)
-        if (!n || _stricmp(g_modfiles[n - 1].rel, g_modfiles[i].rel)) g_modfiles[n++] = g_modfiles[i];
+        if (game_checks(g_modfiles[i].rel))
+            fprintf(stderr, "[mods] %s: left out %s, the disc's is used: the game checks this file and would stop\n",
+                    g_mod_name[g_modfiles[i].mod], g_modfiles[i].rel + 1);
+        else if (!n || _stricmp(g_modfiles[n - 1].rel, g_modfiles[i].rel)) g_modfiles[n++] = g_modfiles[i];
     g_nmodfiles = n;
 }
 
@@ -548,7 +563,7 @@ static uint32_t k_NtQueryInformationFile(X86Ctx *c, const uint32_t *a) {
         break;
     default:
         fprintf(stderr, "NtQueryInformationFile: class %u not implemented\n", a[4]);
-        exit(4);
+        fatal_exit(4);
     }
     iosb(a[1], STATUS_SUCCESS, len);
     return STATUS_SUCCESS;
@@ -598,7 +613,7 @@ static uint32_t k_NtSetInformationFile(X86Ctx *c, const uint32_t *a) {
         break;
     default:
         fprintf(stderr, "NtSetInformationFile: class %u not implemented\n", a[4]);
-        exit(4);
+        fatal_exit(4);
     }
     iosb(a[1], STATUS_SUCCESS, 0);
     return STATUS_SUCCESS;
@@ -669,7 +684,7 @@ static uint32_t k_NtQueryVolumeInformationFile(X86Ctx *c, const uint32_t *a) {
         break;
     default:
         fprintf(stderr, "NtQueryVolumeInformationFile: class %u not implemented\n", a[4]);
-        exit(4);
+        fatal_exit(4);
     }
     iosb(a[1], STATUS_SUCCESS, len);
     return STATUS_SUCCESS;
@@ -765,7 +780,7 @@ static uint32_t k_NtDeviceIoControlFile(X86Ctx *c, const uint32_t *a) {
         break;
     default:
         fprintf(stderr, "NtDeviceIoControlFile: IOCTL %08X not implemented\n", a[5]);
-        exit(4);
+        fatal_exit(4);
     }
     iosb(a[4], STATUS_SUCCESS, len);
     complete_io(c, a[1], a[2], a[3], a[4]);

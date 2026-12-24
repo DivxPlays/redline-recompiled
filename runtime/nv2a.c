@@ -134,8 +134,8 @@ void nv2a_dma_object(uint32_t id, uint32_t cls, uint32_t base, uint32_t limit) {
 /* guest address of `offset` inside DMA context `id` */
 uint32_t nv2a_dma_addr(uint32_t id, uint32_t offset) {
     if (id >= MAX_DMA || !g_dma[id].cls || offset > g_dma[id].limit) {
-        fprintf(stderr, "[nv2a] bad DMA access: context %u offset %08X\n", id, offset);
-        exit(6);
+        fprintf(stderr, "nv2a: bad DMA access: context %u offset %08X\n", id, offset);
+        fatal_exit(6);
     }
     return g_dma[id].base + offset;
 }
@@ -145,6 +145,8 @@ uint32_t nv2a_dma_addr(uint32_t id, uint32_t offset) {
  * paces the game to the display. */
 static uint32_t g_flip_read, g_flip_write, g_flip_modulo = 1; /* under g_flip_lock */
 static uint32_t g_read_incs, g_traps; /* for nv2a_report */
+static int g_frame_done; /* the push buffer just ended a frame (with the GPU lock) */
+static int g_owed;       /* the last vblank's present was left out (with the GPU lock) */
 static volatile int g_stalled; /* STALL_FLIP or STALL_TRAP: the push buffer waits for the driver (set under g_flip_lock) */
 static volatile uint32_t g_put; /* latest DMA_PUT */
 int64_t nv2a_push_ticks(void) { return g_push_ticks; }
@@ -209,7 +211,9 @@ static int method(uint32_t subchannel, uint32_t m, uint32_t arg) {
         case 0x0120: g_flip_read = arg; break;                                 /* NV097_SET_FLIP_READ */
         case 0x0124: g_flip_write = arg; break;                                /* NV097_SET_FLIP_WRITE */
         case 0x0128: g_flip_modulo = arg ? arg : 1; break;                     /* NV097_SET_FLIP_MODULO */
-        case 0x012C: g_flip_write = (g_flip_write + 1) % g_flip_modulo; break; /* NV097_FLIP_INCREMENT_WRITE */
+        case 0x012C:                                                           /* NV097_FLIP_INCREMENT_WRITE */
+            g_flip_write = (g_flip_write + 1) % g_flip_modulo, g_frame_done = 1;
+            break;
         case 0x0130:                                                           /* NV097_FLIP_STALL */
             if (g_flip_read == g_flip_write) g_stalled = stall = STALL_FLIP;
             break;
@@ -251,8 +255,8 @@ static void run(void) {
     static int kicks;
     while (g_get != g_put && !g_stalled) {
         if (++guard > 50000000) {
-            fprintf(stderr, "[nv2a] push buffer runaway at %08X (put %08X)\n", g_get, g_put);
-            exit(6);
+            fprintf(stderr, "nv2a: push buffer runaway at %08X (put %08X)\n", g_get, g_put);
+            fatal_exit(6);
         }
         uint32_t w = M32(g_get);
         g_words++;
@@ -279,11 +283,18 @@ static void run(void) {
             }
             g_get += 4 + 4 * n;
         } else {
-            fprintf(stderr, "[nv2a] bad push buffer word %08X at %08X\n", w, g_get);
-            exit(6);
+            fprintf(stderr, "nv2a: bad push buffer word %08X at %08X\n", w, g_get);
+            fatal_exit(6);
         }
         REG(USER_DMA_GET) = g_get;
         gpu_safepoint();
+        if (g_frame_done) { /* the next frame waits for the graphics card (render_behind), then for the present that held up,
+                             * or it would take that frame's place unseen; the game then waits for room here. 2 s at most.
+                             * One after the other: that present itself can leave a slow card behind again */
+            int i = g_frame_done = 0;
+            for (; g_gpu_threaded > 0 && i < 2000 && render_behind(); i++) gpu_leave(), Sleep(1), gpu_enter();
+            for (; g_gpu_threaded > 0 && i < 2000 && g_owed; i++) gpu_leave(), Sleep(1), gpu_enter();
+        }
     }
     REG(USER_DMA_GET) = g_get; /* also when there was nothing to run (the first kick sets it from PUT) */
     if (ktrace() && ++kicks <= 40)
@@ -365,10 +376,13 @@ void nv2a_vblank(void) {
     g_vblanks++;
     if (g_display_start) {
         gpu_enter();
-        render_present(g_display_start & 0x0FFFFFFF);
+        if ((g_owed = g_gpu_threaded > 0 && render_behind())) render_skip(); /* without the thread nothing holds the game */
+        else render_present(g_display_start & 0x0FFFFFFF);
         gpu_leave();
     }
-    g_pcrtc_pending |= 1;
+    /* a present left out holds the game's vblank too: D3D shows its next queued frame on each, and the one the card has
+     * not shown yet would go unseen. Not at 30 FPS, where the game's clock counts them */
+    if (!g_owed || forza_fps() == 30) g_pcrtc_pending |= 1;
 }
 
 /* NV_PMC_INTR_0 summarises the units: PGRAPH (bit 12, software methods) and PCRTC (bit 24, vblank) */

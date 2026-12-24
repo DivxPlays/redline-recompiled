@@ -72,10 +72,10 @@ sections (FZGINIT's static-initializer list). Pointers into code already reached
 Jump tables: `cmp`-bounded forward tables, plus the CRT memcpy forms (slot 0 padding, negative index).
 
 Runtime design:
-- **Memory**: guest RAM (128 MiB) is one shared section mapped at its own addresses and again at 0x80000000,
+- **Memory**: guest RAM (192 MiB, GUEST_RAM_END in xbox.h) is one shared section mapped at its own addresses and again at 0x80000000,
   like the Xbox's physical-memory alias that drivers use for DMA; physical address == low guest address.
   The first MiB of the alias is separate and holds a stub kernel PE header at 0x80010000 (XAPI inspects it).
-  Kernel-owned structures live at 0xB0000000. Game allocations come from a bump heap at 0x00800000.
+  Kernel-owned structures live at 0xB0000000. Game allocations come from a first-fit heap at 0x00800000.
 - **Kernel calls**: thunk slots hold 0xFFFF0000+ordinal (functions) or the address of the data export.
   `kernel_call` unpacks stdcall/fastcall/cdecl arguments and pops them like the real callee.
 - **Threads**: one host thread per guest thread, but a global lock lets only one run guest code at a time
@@ -140,6 +140,10 @@ histogram (`nv2a_report`).
 - SEH/C++ exception unwinding has no runtime support yet.
 
 ### Release checklist (0.1, as of 2026-11-04)
+**Done for 0.4.0 (2026-12-24):** the README keeps 0.3.0's design, with four new sections and buttons. Its new pictures
+come from the game's own F9 (no version in the corner, so they don't age; achievement.jpg can't, F9 leaves the pop-up
+out) and, for the launcher, a scratch folder with an empty build; both views of the race are one frozen frame. The
+trailer is still 0.3.0's.
 **Done for 0.3.0 (2026-11-12):** the owner chose the README design (14 Big Numbers, 16 Image Buttons, with a FAQ)
 and the trailer style (hype-cuts) from a page of 8 + 7 + 8 options; docs/look.md records them.
 Works: boot, intro, title, profiles, main menu, Arcade and Free Run races (Maple Valley, Silverstone, Tsukuba),
@@ -238,7 +242,11 @@ showroom, assists, Recomp Settings, pause/quit, videos, sound, saves.
   car, as they should.
 - **Crash message.** Done (2026-11-04): every stop on an error goes through fatal_exit (main.c): exits with an
   error code, abort(), the crash handler and unhandled host exceptions show a box with the log's last report and
-  where the log is (not under TESTKEYS).
+  where the log is (not under TESTKEYS). The error's own log line must not start with a [tag], or the box quotes another.
+  An access violation in another module is passed on only under Wine: Windows never calls on_unhandled when it cannot unwind
+  the stack (a driver's or an overlay's), and the game then ended with no box. So a DLL that would catch its own stops the
+  game on Windows, as in 0.3.0. A lost graphics device ends in render.c's fail(), which asks for the reason whatever call
+  failed; present() looks at Present's answer and at a failing GetBuffer (after a resize the swap chain has no buffers).
 - **No command prompt with the game** (reported). Done (2026-11-04): redline.exe is a Windows program
   (/SUBSYSTEM:WINDOWS, /ENTRY:mainCRTStartup); its output goes where it is sent (the launcher's build\redline.log,
   a script's file) or, started on its own, to redline.log beside the exe.
@@ -441,7 +449,8 @@ Not for 0.1: Xbox Live (never), System Link, DES.
   each, one at a time; as wide as the text, 1/12 of the screen's height. The sound, after the owner turned down a
   synthesized chime and 130 CC0 sounds from Kenney's packs: the game's own FanFare (media\Audio\UISounds.xwb, entry
   31, Xbox ADPCM 44.1 kHz stereo), read from the player's disc at the first pop-up (audio.c chime_make; nothing of
-  the game ships): its first 3.5 s, faded out over the last 0.8 s, x0.55 (-6 dBFS peak), mixed into the front pair.
+  the game ships): its first 3.5 s, faded out over the last 0.8 s, x0.55 (-6 dBFS peak; x0.275 since 2026-12-23, 6 dB
+  down like the game's own sounds), mixed into the front pair.
   Checked: a 20 s recording has it at every pop-up (correlation 1.0 with the approved cut). The wave bank format (v3:
   regions, 24-byte entries, 64-byte names) is read in audio.c; ACHTEST=n earns achievement n in the test file
   (build\achievements_test), for trying it.
@@ -492,7 +501,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
      release folder plus a driver script (the launcher's file dialog given C:\Map\Forza.iso, Build, then Play): the
      launcher fetched its tools, built in 7 min (zig's cache cold, 2 compiles at a time in the sandbox's memory), and
      the game ran, still showing its attract movies 33 min later; no error windows, no crash, Defender clean.
-     Left: Cancel cannot stop a download in progress (URLDownloadToFile blocks); fetch_sdks.py under the fetched
+     Left (Cancel during a download: fixed 2026-12-23, #40): fetch_sdks.py under the fetched
      Python not yet run (the DLSS and FSR files were copied in for the tests, to download nothing but the three
      approved tools). Visual Studio stays the development build (python tools/build.py).
 - **A how-to for making the texture pack** (tools/texextract.py, tools/texpack.py, Real-ESRGAN; and the videos).
@@ -508,7 +517,10 @@ Not for 0.1: Xbox Live (never), System Link, DES.
   ends the job's process tree; both tools skip what they did, so "Carry on" picks up; texpack.py writes each texture
   under .tmp and renames it (a Cancel while writing had left nothing half-written by luck) and clears .tmp files at its
   start. A failure stays on the Ready page: its last log line in amber, "4x textures: try again", the details;
-  texpack.py ends a Real-ESRGAN failure with a sentence about Vulkan as the last line. texextract.py builds its hash
+  texpack.py ends a Real-ESRGAN failure with its reason as the last line (memory, driver or no Vulkan). Measured peak
+  on the RTX 4090: 2.3 GB at its own settings, 1.3 with one picture at a time, 0.9 at tile 100, 0.62 at 64, 0.56 at
+  32 (three times slower than 64). The Ryzen 9000's Radeon fails at every size: "vkAllocateMemory failed -2" at
+  ~230 MB, probably because ncnn uses only the 256 MB heap the processor can write to. texextract.py builds its hash
   DLL with zig when the build's zig is there (players have no Visual Studio; same keys as MSVC's). A tool whose
   checked file is gone is fetched again (not only by its .ok). Checked in a test copy under build\ (the dump and pack
   hard-linked, aliases.txt / nopack.txt copied, zig by a junction, the launcher driven by posted keys and pictured with
@@ -661,7 +673,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
        itself. A car painted before keeps its blank layers until painted again. READBACKDUMP=1 saves each target
        read back as build/rb_<address>.bmp.
   - **#27 "Steering wheel not working"** (2026-11-12, a Fanatec CSWB V2; the owner answered that wheels are planned):
-    input is XInput only (hle_xinput.c), so DirectInput wheels are not seen. On the roadmap: "Steering wheels" below.
+    built for 0.4.0 as a beta: "Steering wheels (#27)" below. Ask them to try it before closing.
   - **C1002, compiler out of heap in pass 2** (#2, #3, #8, #16; Visual Studio 2026 and Build Tools 2022, 16 GB RAM,
     16 CPUs): recomp/funcs_039.c's f_002E5DC0, f_002E6930, f_002E74E0, f_002E8050 (~4,000 lines each), then D8040.
     **Fixed 2026-11-10** (not released): measured alone, funcs_039.c took 65.4 GB of commit to compile (it built here
@@ -680,7 +692,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     thing in Build, before the tools' 95 MB and the 3.6 GB unpack (an ISO unpacked before is checked in game\, as the
     image may be gone). A folder is checked the same way. The headline says what it is, from the XBE certificate:
     another release of Forza (its version; USA Rev 1's Forza.xbe is 70), another game (its title, from default.xbe),
-    the right version with other bytes (damaged or modified), or no Xbox image. Not the region: Rev 1's Forza.xbe is
+    the right version with other bytes (another edition, damaged or modified), or no Xbox image. Not the region: Rev 1's Forza.xbe is
     marked for every region (7), so editions cannot be named by it. Tested on made-up XISOs and a made-up full-disc
     image (each case at choosing; Build with a wrong one, and with the right one, which went on to the unpack and step
     4); not on a real disc of another edition.
@@ -707,7 +719,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
       car select still 1.2 s once per PC (sync). Checked: a cold-cache race looks complete (cars, track, mirror, HUD).
     - Left, warm cache: CUIPlayerProfile ~0.54 s and CPreEventOverlay ~1 s (no shaders: the game's own loading),
       the countdown ~0.3 s (the texture pack's deliberate wait, g_texwait_ms 100, for a new scene's replacements),
-      and three 2-3 s gaps at boot behind the black screen.
+      and three 2-3 s gaps at boot behind the black screen (the start-up screens' timers: #64).
   - **Controls vs the game's diagram** (#3): Controller Options with "Shift on A/B Buttons" shows X e-brake, A gear
     up, B gear down; the port's table (hle_xinput.c g_bind) has A e-brake, B up, X down, and the keyboard's E/Q send
     B/X. Check in the game which pad buttons shift under each Controller Options layout; match it or document it.
@@ -747,8 +759,8 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     on a face button's pressure), so the choice holds in every layout; the face buttons, shoulders, triggers and
     stick clicks do only what is bound, the d-pad, Back and right stick axes keep their job unless bound; SHIFT ON
     SHOULDERS is then ignored. A button bound to a second action leaves the first. The capture: the game sees nothing
-    of the pads while it waits; buttons held when it starts or ends count only once released (the menu calls the
-    row's factory a moment after A); Start, 5 s or any keyboard key gives up. Menus keep buttons by position. The
+    of the pads while it waits; buttons and keys held when it starts or ends count only once released (the row runs
+    with A still down); Start, 5 s or any keyboard key gives up. Menus keep buttons by position. The
     LAYOUT row goes back to the game's (pad_custom = 0). Names follow the pad last used (CROSS, R1... on a
     PlayStation pad; not checked, none here). Labels over ~20 characters wrap, and the menu does not redraw a row's
     description while it is selected. Checked with script-held pad buttons (TESTKEYS 8193-8203 now RB LB R3 L3 A B
@@ -782,7 +794,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
   - **Crash loading a race at 720p: "guest heap exhausted"** (#17, RX 9060 XT; after one or several races, always on
     a race selection screen): "want 1000 at 08000000; 757 free ranges, 2ACA3D0 bytes" (43 MB free, 111 MB live:
     00266BE5 55 MB, 002FB568 34 MB, 0026BC1E 15 MB). The player found 1080i does not crash: only 1080 gets 192 MiB
-    of guest RAM (main.c g_ram_end). **Fixed 2026-11-10** (not released). The 1,011 4 KiB blocks by 00267332 are
+    of guest RAM. **Fixed 2026-11-10** (not released). The 1,011 4 KiB blocks by 00267332 are
     XAPI's VirtualAlloc (NtAllocateVirtualMemory, through [0x4863F0]), which kernel.c aligned to 64 KiB, so each one
     left a 60 KiB gap; UILOG's screen lines now print the heap (live, top, free, largest free range), and at 720p
     the free space below the top was ~33 MB in pieces of at most F000 by the first race. The failing "want 1000"
@@ -790,7 +802,9 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     (the player's 1080i workaround), and the "exhausted" line now gives the alignment and the largest free range.
     Measured at 720p / 128 MiB, the North American Open: the live heap grows ~330 KB a race and the top ~320 KB
     (results screen 4CC80E0 -> 4D1A1F0 over races 1-3): maybe a slow leak, or caches filling; watch longer runs.
-    **Lead for a real fix of the fragmentation** (480p keeps 128 MiB): VirtualAlloc page-aligned instead of 64 KiB
+    (The slow leak was real: ended threads' stacks, fixed 2026-12-23 with 192 MiB in every mode; see "Open GitHub
+    issues", 1, which also explains the crash below.)
+    **Lead for a real fix of the fragmentation**: VirtualAlloc page-aligned instead of 64 KiB
     put a 720p race load's heap top at 74.8 MB instead of 99 MB (free pieces 0.5 MB instead of 26 MB), but crashed
     while loading the first race: a garbage pointer (34F0DB50) pushed on the free list of the small-block allocator
     at 0027D540 (4 KiB pages, link at +FFC). Something relies on the 64 KiB alignment (or on blocks not being
@@ -885,12 +899,9 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     it off, VSYNCPHASE=<0-1> moves the aim (testing). Not checked: a G-Sync / FreeSync screen in its variable mode.
   - Not to act on: wishes (more threads, a graphics overhaul, more tracks, DLSS 5, path tracing, "do FM8 next"),
     comparisons with xRevive and Relive, AI criticism.
-- **Linux / Steam Deck support** (requested 2026-11-08). First step: run the Windows build under Proton/Wine (the
-  Deck's way): D3D11 through DXVK, FSR 3's D3D12 through vkd3d, SDL3 input as is; DLSS is NVIDIA-only (not on the
-  Deck). The build on the player's PC is the hard part there (MSVC under Wine): the simpler-requirements work
-  (a portable compiler) would fix it for Linux too. Then the Deck itself: 1280x800 (16:10), its controls, and
-  defaults for its APU (render scale 1, FSR 1, 60 fps). A native Linux build (no Wine: Vulkan or GL instead of
-  D3D11, SDL audio instead of WASAPI, the Win32 calls in the runtime) would be a much bigger step.
+- **Linux / Steam Deck support** (requested 2026-11-08): parked, see "Parked: Steam Deck and Linux" below. A native
+  Linux build (no Wine: Vulkan or GL instead of D3D11, SDL audio instead of WASAPI, the Win32 calls in the runtime)
+  would be a much bigger step.
 - **Mod support** (requested 2026-11-08; possible, in steps). 1) File mods: file.c already maps D:\ to the game
   folder, so a mods\<name>\ folder whose files take the place of the disc's (cars, tracks, menus, strings, sounds)
   is a small change, with an order between mods and a Recomp Settings page to switch them on. The texture pack and
@@ -908,14 +919,46 @@ Not for 0.1: Xbox Live (never), System Link, DES.
   instead); car folders, event pictures, fonts and the start-up screens are loose files. A mod adding a file the
   disc lacks is opened by name but not listed in a directory search. Checked: a mod putting the team splash in
   place of FrontEnd\EN\DisclaimerScrn.xpr showed it at start (the disclaimer's text without it); MODS turned it off
-  (mod_test=0) and the next start left it out. Not checked: a car or track mod, files the game copies to the hard
+  (mod_test=0) and the next start left it out. **37 files are the disc's always** (2026-12-24): the game checks every .xb2 and
+  .ca2 against SHA-1s in Forza.xbe's section BKGDINST and stops on the dirty-disc screen, so file.c game_checks leaves a mod's
+  copies out and the log says so. To allow them, make that table again in guest memory from the mod's file (the idea in PR
+  #76). Not checked: a car or track mod, files the game copies to the hard
   disk's cache (the installer compares times, so a mod's file should be copied again).
-- **HDR** (requested 2026-11-08). The game draws in 8-bit SDR, so HDR means expanding its picture: an HDR10 swap
-  chain (R10G10B10A2, ST.2084) or scRGB (FP16) when Windows reports an HDR display (IDXGIOutput6), the final
-  shrink/upscale pass mapping SDR to HDR (paper white for the HUD and menus, a peak brightness, highlights such as
-  the sun, lights and bloom lifted), and the scene's own targets kept at more than 8 bits where that helps.
-  Settings: HDR on/off, peak brightness, paper white. DLSS / FSR 3 told their input's range. Check: a picture
-  that matches SDR at paper white, nothing clipped or washed out, screenshots tone-mapped back to SDR.
+- **HDR** (requested 2026-11-08). **Built 2026-12-23** (experimental, off to start with; not released). The game's own
+  light goes past white: in a sunny race 0.05 to 1.8% of the picture is past 1 and up to about 3 (the sun on cars'
+  paint, brake lights, the edges of clouds; the sun's disc and the sky are textures and stay at 1), next to nothing
+  under clouds. The Xbox cut it off in two places, each pixel's last sum (the final combiner) and the 8-bit surfaces; the
+  clamps between the combiner's stages cost nothing (lifting them too changed no counts, and changed the picture below
+  white), so only the last sum is let past 1. No picture is stretched: what was at or below white is as before.
+  - While HDR is on and the window's screen is in Windows' HDR (vblank_watch: IDXGIOutput6 ColorSpace G2084, asked
+    every second, the outputs again when the factory isn't current), window_size() makes the window's surfaces
+    R16G16B16A16_FLOAT (ResizeBuffers, then SetColorSpace1 G10_P709: the pair must match) and targets_hdr() the
+    screen-size colour targets with their pictures kept. render.c hdr_mode() picks each draw's shader: PS_SCENE (into
+    the 2x-wide anti-aliased scene), PS_FRAME (the one draw that brings it into the frame: its inputs too), and
+    PS_READ for any other draw that reads such a surface: what it reads is cut off at white, or the glow, made from the
+    scene, came out stronger than the Xbox's. The mode is in the shader's key and its warm-up record; without HDR the
+    shaders' source is the same as before, to the byte.
+  - present() composes in colours as displayed (white 1) in `picture`, so photos, texts and screenshots work as before
+    (in_8bit() for what the CPU reads: CopyResource between formats silently does nothing), then g_hdr_ps makes light of
+    it: gamma 2.2 up to white, past it each channel by itself eases to the peak. (First the brightest channel eased and
+    the others kept their share of it: 91% of the pixels past white came out darker than in SDR, a white glint on blue
+    paint as blue.)
+  - Auto brightness: Windows' SDR white, at most half the peak, so there is room for the light (this PC's screen: 460
+    nits, Windows' white 380, so 230). Auto peak: MaxLuminance, 600 if the screen names none.
+  - DLSS and FSR 3 get linear FP16 with their HDR and auto-exposure flags, made again when HDR changes. up12.cpp's
+    finish() waits for the card before it releases what the last frame may still use (window resizes needed that too).
+  - Cost: about 220 MB more graphics memory at render scale 4x in 720p; the frame rate measured the same. The first
+    race with HDR on compiles its shaders' HDR versions once, as after an update (warm_proc makes each kept record only
+    in its own mode).
+  - Tests: HDRTEST=1 (the last pass's curve, read back). build/hdr/ (not in git): look2.py's raw dumps of scene, frame
+    and window, matrix.py through the picture modes, toggle.py the in-game switch, live.py ten switches in a race with
+    DLSS or FSR 3, same.py one frozen frame with HDR off and on, move.py the window over to an SDR screen and back.
+  - Checked 2026-12-23 on an RTX 4090 and one HDR screen: 480p, 720p, 1080i, ultrawide, DLSS, FSR 1 and 3, the videos,
+    menus, a race, a replay, F9, the read-backs, and the players' compiler. One frozen race frame, off against on: at
+    or below white no pixel more than 2/255 darker, the only brighter ones the light past white and its edges. Not
+    checked: AMD and Intel cards. The owner looked at it on their HDR screen the same day: looks good.
+  - Windows' own screenshots of an HDR window come out too bright; F9's don't. Trailers (record.py sees
+    to it) and the README's pictures: HDR off.
 - **Camera views** (players report the other views don't work, 2026-11-08). **Reproduced and fixed 2026-11-10**
   (not released): a race has four views (V / Black): two chase views were fine, and the bumper and hood views
   showed only the HUD and the rear-view mirror on black, at 16:9 and 4:3 alike (not the widescreen code, not the
@@ -961,28 +1004,520 @@ Not for 0.1: Xbox Live (never), System Link, DES.
   and 21:9 (main menu); 16:9 never runs it. Then at 32:9: the start-up splashes and the intro movie (a soft glow
   either side), Select Car Class, the loading screen (filled); Select Car and its Assists dialog keep black sides
   (3D car). Not checked: the garage, dialogs over a race. 2) (moving the menus' edges to the screen's) not done.
-- **Steering wheels** (#27, a Fanatec CSWB V2; the owner, 2026-11-12: on the roadmap "for future addition"). Input
-  is XInput only (hle_xinput.c), and most wheels are DirectInput devices, so the game never sees them. SDL3 is
-  already linked and reads them (SDL_Joystick: axes, buttons, force feedback through SDL_Haptic). Steps: 1) a wheel
-  as controller 1: steering on the left stick's X, the pedals on the triggers (separate or combined axes), its
-  buttons on the pad's, so every layout of the game's Controller Options works; 2) a Recomp Settings page to bind
-  axes and buttons, with ranges and dead zones (pedals differ by make and are often inverted), kept per device;
-  3) force feedback from the game's own vibration (XInputSetState's motors) or better, from the car's steering
-  forces, if the game exposes them; 4) the game's own MadCatz and Speedster wheel layouts for their steering
-  ratio. Check with a real wheel (none here): ask a player with one to try a test build.
-- **Mouse camera look** (the owner, 2026-11-12: on the roadmap "for the future"). In a race the right stick looks
-  around and the keyboard has Z / X / C (look left, right, back); the mouse does nothing. Steps: 1) find what the
-  right stick drives: the race camera's look angles in each view (two chase, bumper, hood), following the stick's
-  value with MEMWATCH to where the camera reads it (every camera goes through 0x1DA620); 2) move those angles from
-  the mouse directly, not through the stick: a stick's dead zone and response curve make a mouse feel like a stick
-  (#7: Saints Row ignored the first 30% of tilt in Stilwater); only if the angles cannot be reached, a mouse-as-stick
-  driver like Stilwater's mouse_look, starting past Forza's measured dead zone; 3) when the mouse rests, the view
-  eases back to the front as letting go of the stick does (check what the stick does), or stays (a setting);
-  4) the mouse is captured (hidden, raw input, so high-DPI mice count in their own units) only while driving
-  (forza_racing) and released in menus, the pause menu and when the window loses focus; 5) settings in Recomp
-  Settings and the launcher: Mouse look on/off, sensitivity, invert up/down. Check every view, replays, 16:9 and
-  ultrawide, Alt+Tab and the pause menu letting the cursor go.
+- **Steering wheels (#27), built 2026-12-23, beta: never tried on a real one** (runtime/wheel.c, all of SDL's side and the
+  arithmetic; hle_xinput.c, buttons and the input thread; hle_forza.c, the car and the pages; the owner, 2026-11-14:
+  ship it so, with a Force feedback option).
+  - **The game has a wheel mode of its own.** For an Xbox controller of subtype 0x10 it set bits 5-6 of the car's control
+    byte 3 to 1 (P+0xE78, P = M32(car+0xA0)+0x10; gas, brake, steer as a signed byte, flags). hle_ForzaHumanControls now
+    writes that mode, the steering and the pedals after the game's own 0x597E0, so there is no pad dead zone, no slow
+    turning, no smaller lock and nothing to pre-compensate. A replay keeps the same 4 bytes: one of a race driven with
+    the wheel ran along the same line (median 0.00 m).
+    Full lock falls with speed, measured in a Civic: 35 degrees up to 12 m/s, 15 at 18, 12 at 22, 9 at 26, 6.5 at 33.
+  - As a corner opens, the front tyres may be pushed against the way they point; the wheel mode then has a second rule
+    (0xE4064) that turns the wheels 5 to 10 times as far, and flips between the two every few ms: 1.5% of the samples of
+    a race, all with the wheel near the middle. The game's own code, so the Xbox's wheels had it too; left alone. The
+    force feedback is smoothed (60 ms) so as not to rattle.
+  - **Who steers:** whoever did last. Turning the wheel by more than 3% of lock takes over; a stick or key takes it back. A
+    wheel left lying off the middle does nothing. The pedals always work, but only once seen released.
+  - **Settings:** Recomp Settings > STEERING WHEEL and WHEEL BUTTONS. The steering axis and the buttons are guessed from
+    the make; the pedals are learned (press it, let it go). recomp.ini: wheel_<control>, _dev, _rest, _full, wheel_custom,
+    wheel_range (AUTO: 30%, 270 of 900 degrees; 100% in Xbox mode), wheel_dead, wheel_force, wheel_reverse; `wheel=0`
+    turns all of it off (a Moza may hang when opened).
+  - **Force feedback** (off to start with): from the front tyres' sideways force and slip (feel() in hle_forza.c,
+    pull_of() in wheel.c), one long constant force through SDL_Haptic, plus a damper and the pad's rumble as a small
+    buzz. It ends by itself 150 ms after the car stops sending: pause, finish, replay, another window, a pad steering;
+    and at exit or a crash. In a race it was always against the steering, 0.78 of full at most.
+  - **Tests:** TESTWHEEL=<file> makes SDL's own virtual wheel and separate pedals from a file (deleted: unplugged); INPUTLOG=1
+    logs the force every 250 ms. Driven through a 3-lap race and its replay by a script; also a manual gearbox, and split
+    screen with TESTPAD2 (the wheel drives player 1's car only). Photo Mode ignores the wheel, so its hints show the keys.
+    Reviewed by five independent readers, each checked by another: every real finding is fixed or noted here.
+  - **Not known without a real wheel:** which way a force really pushes (REVERSE FORCES is there for that), how strong it
+    feels, whether the motor starts, what each make's buttons are. Fanatec's reporter in #27 offered to test.
+  - **Limits:** one set of controls, not one per wheel; two devices of one make and model are told apart by which came
+    first; no clutch or H-shifter; the wheel and the first pad are both player 1, so split screen needs two pads.
+- **Mouse camera look** (the owner, 2026-11-12; #7), **done 2026-12-24** (runtime/look.c; `python tools/test_look.py` checks it
+  without the game). MOUSE LOOK (OFF, SWINGS BACK 1.5 s after the last move, STAYS; the middle button looks ahead), MOUSE
+  SPEED and INVERT MOUSE in Recomp Settings and the launcher (recomp.ini mouselook, mousespeed, mouseinvert). It starts
+  OFF for new players (the owner, 2026-12-24).
+  - **Not through the stick** (RX = 0.5 answered from the code, 0xD0F90 and 0xD1020): the look goes to the stick's direction,
+    smoothly up to 45 degrees either side, then in steps of 45. The two chase cameras (update 0xD3240) have a turn (+0x28), a
+    distance (+0x2C) and a height (+0x38) for a debug control (0xD3070) that never runs in the shipped game, so
+    look.c writes the turn and the height at the start of each update (the distance would be a zoom for the wheel). In there, not
+    before the manager's (0xD9950): a change of camera zeroes them and updates the new camera in the same frame. The camera's
+    height on a slope is a slow spring (+0x30); a turn has to move it by the slope's difference (0xCFDE0), as the game does for the
+    stick, or a flick on a hill leaves the camera up to 1.1 m too low or high for half a second. Hood and bumper (0xD6510) have
+    none of these: what they look at (+0x20) is turned about the car's up after the update. Each limits up and down for
+    itself (0.5 up from the bumper would be under the road for a chase camera). Moves count only while one of the four is the
+    camera (+0xCA0): the countdown's shots of the car are camera 16, a pit stop's 17.
+  - By the game's time step, so nothing moves while paused. Player 1's cameras only: the update's input object has the player's
+    number at +0x20. Raw input (WM_INPUT), registered only while the mouse is held: the window in front, in a race
+    (mouse_use() == 2, render.c). ClipCursor keeps it in the picture. Any program can end that (seen in a test: the cursor
+    left the window while the view turned on), so WM_INPUT holds it again; WM_SETCURSOR over the picture takes or lets go. Never while the window is moved or sized (WM_ENTERSIZEMOVE): the clip and Windows' drag push each other on.
+  - Checked: the four views, driving; both modes; each change of view frame by frame; flicks on hills; the countdown; paused;
+    looking back; a replay; split screen (player 2's half the same to the pixel).
+    A new entry in hle.txt needs tools/lift.py before the build. TESTKEYS codes 8216-8220 are the mouse;
+    build/firstrun/lookgame.py, lookparts.py, lookbugs.py (what the review found), and reallook.py with the real mouse once nobody is
+    at the PC.
+  - Nothing from a mouse that sends places instead of moves (Remote Desktop, a pen).
 - **Nothing of 0.2 goes to GitHub until the owner says it is ready to release.**
+
+### Final checks of 0.4.0 (2026-12-24)
+A review of everything since 0.3.0 found 24 faults, all fixed; what is worth knowing later:
+- **build.py goes by content, not by file times** (stale(), made_from.json in each object folder; `python tools/test_build.py`):
+  a release's files carry the commit's time, which can be older than the player's last build, and 0.3.0's objects were then
+  linked into 0.4.0. zig's objects moved to build/zig/rt and build/zig/game, because 0.3.0's build.py keeps no note and would
+  mix its own in. Visual Studio only: after building an older commit in the same folder, delete build/runtime/made_from.json
+  and build/recomp/made_from.json. Going back to 0.3.0 needs a fresh folder (0.4.0's extra .c files stay and don't link).
+- **Sound** (audio.c): play_device() plays on the default device until it fails or Windows names another default (an
+  IMMNotificationClient: asking once a second took the audio thread 3 to 5 ms), then run_timer() mixes half a second silently
+  and it is opened anew. A new "WASAPI" line in the log is the sign. No real device was unplugged for this.
+- **DLSS / FSR 3** (render.c): present() uses a Snapshot only for its own frame: newer (nth) than any shown before, or the
+  same address again; never under a video. nv2a_flip_count cannot tell a new frame: the driver writes the display start at
+  every vblank. It is taken when the scene is read into a screen surface (a dialog's blurred backdrop reads it before). Split
+  screen has no motion and no jitter (a view must be taller than half the screen), so it gets FSR 1; a 640x240 clip does not
+  tell it, every race has one.
+- **Waiting for a key** (hle_xinput.c): 5 s, or a new press on a pad or wheel, but not while a keyboard key is held: Steam's
+  desktop layout sends one press as both. The input thread enforces it for CONTROLLER BUTTONS too: with only a wheel there,
+  nothing else did, and the wheel was locked out.
+- **The launcher** says when its own version and runtime/version.h's differ, and takes a build of either. Its window is capped
+  at the monitor's work area. The port works with code-page paths: g_odd_name tells a folder that has none.
+- **Played on the players' build** (zig; build/final/suite.py, still.py, modrow.py, not in git): HDR, ultrawide with the widest
+  view, everything as on the Xbox, and HDR with DLSS and the 4x pack: two tracks each, all cameras, pause, replay, Photo Mode,
+  F9: no warnings, 144 pictures a second (60 with 30 fps chosen), 0.7 to 4.1 GB. A 0.3.0 player's career goes on after the
+  update: a race to the end, the prize money there after a restart. A mod's ui_ntsc.ca2 is left out and the menu comes up.
+- **DLSS and FSR 3 worked on the whole frame, HUD included** (0.3.0 too, by its code): over a moving scene the race clock's last
+  digits smeared and the results' lettering shimmered at its edges. **Fixed 2026-12-24**: the HUD has a layer of its own ("The HUD's
+  layer", under DLSS and FSR 3 below).
+- **Windows Sandbox** (4 GB of memory, nothing installed): the trial package scans clean, fetches its tools, builds from the
+  disc in 13 min (one compile at a time: 1.5 GB of free memory each) and plays to the main menu; the zip starts, and goes over
+  0.3.0 with its files kept. The bar stands at 83% while compiling, about 8 of those 13 min, as in 0.3.0: build.py prints no count.
+  All three again after the lettering fix (2026-12-24, 12 min, into the showroom, without an upscaler); the players' compiler's
+  build raced here with DLSS and FSR 3. Two test games at once with Blender running starve one of them: time them one by one.
+- Known and left: texhash.dll (texextract.py) and the function lists are judged by file times or by being there; a .c file
+  taken out in a later release stays in a player's folder and is still compiled; the launcher at 1080p and 200% covers the
+  lower third of Build.
+
+### To do for 0.4 (chosen by the owner 2026-11-14: "the biggest update yet")
+Plan "Lights, camera, wheel", from 14 studies, each challenged, and a judge panel of three plans. Windows only (the
+Steam Deck is parked, below). Anything that can't be checked here ships labelled beta or experimental, off by default.
+Nothing goes to GitHub until the owner says 0.4.0 is ready (the #31 and #29 fixes wait for it too: no 0.3.1 unless
+the #31 reporter's card turns out to be an 11_0 one).
+- **Photo Mode in replays, and a screenshot key everywhere, done 2026-12-23** (runtime/photo.c; `python tools/test_photo.py`
+  checks the camera and the pictures without the game).
+  - **The camera** is the game's own CCamFree, number 5 of its 18 (vtable 0x49A134, at manager+0x2BC: place +4, forward +0x10,
+    FOV up and down +0x1C, roll +0x20). 0xD9950, the camera manager's update (car, time step, input), runs every frame, paused
+    too: its hook puts the free camera where the picture was (+0xCC0, forward = the view matrix's third column), then moves it
+    itself; the game's own stick reading for it (slot 6) sees nothing, as its input is muted. Switching: 0xD7980(number, car, 0), as
+    the replay's Change Camera does; that button's list at 0x4BECE4 holds {15, 12, 0, 1, 2, 3}, so a player never got 5.
+  - **Pause** as the replay's button (0x1AB330): 0x5759F8's 0x19FB0(0) and the time scale 0x595870 = 0; back: 0x1A060() and the
+    scale it had. A replay already paused stays paused. 0x588B10 = 1 makes the overlay's draw (0x1AA450) return at once: bar,
+    black bands and telemetry gone. (HideHUD, 0x53522E, wasn't needed.)
+  - It flies up to 100 m from the car (or as far as it started), 20 m/s at most, ahead always level (as it looks, it soon ended
+    under the track), through walls and the ground: inside a tyre stack or below the track it shows their insides. The track has no scenery where the TV cameras never look.
+  - It doesn't open during a pit stop: 0xD80D0 holds camera 17 (PitCamAnims) while car+0x3278 is 1 or 2, and 0xD7980 without
+    force (its third argument) then only stores the number for later (+0xCAC). From the code, not seen in a replay.
+  - **Pictures** (photo_frame, render.c): the finished frame before version_text and the toast. Frame at least twice the window
+    (g_supersampled): `composed` at half its own size, 3840x2160 at 1080i and 4x; else what the window shows, so DLSS and FSR are
+    in it. Copied to a staging texture, mapped by a later present without waiting, written by a thread below normal priority
+    straight from the mapping: no frame over 20 ms at 1080i 1x. Up to four at once; one more is dropped. PHOTODIR=folder: elsewhere (tests).
+  - Keys: `key_photo` (P) and `key_screenshot` (F9), rows at the end of DRIVING KEYS, work with either key set (IN_PHOTO and up are ours,
+    never the game's). A pad's Share button (SDL's MISC1) also works in the code, but Xbox pads' never arrives (Windows keeps
+    it), so nothing promises it. A key saved for another job before 0.4.0 keeps to it: load_keys then leaves ours without
+    one (F9 taken by any row, P by a menu key: driving keys don't apply in a replay). TESTKEYS codes 8208-8215 push the sticks.
+  - Left out: full-size 7680x4320 pictures, flying with the mouse (above, Mouse look), a picture's own depth of field.
+- **Graphics options, done 2026-12-23** (all three start on Original, the owner's choice; hle_forza.c's g_settings,
+  the launcher's new Graphics tab).
+  - **Field of view** (`fov`, 100 to 140 percent of the 53 degrees up and down, by the tangent): 0xD2550, the camera
+    manager's getter, whose one caller is the race view (0x994FB). Only the four driving cameras, by vtable: 0x499CF4
+    and 0x499D30 (CCamFollow, CCamFollow2: near and far chase; their own FOV at +0x3C), 0x499D6C and 0x499DA8
+    (CCamCockpit, CCamBumper: hood and bumper; +0x2C). The game zooms with speed: 53 degrees to 20 mph, 62 at 120, 64
+    from 200, so 40% wider is 74 to 87. TV, pre-race and pit cameras, mirror, map, reflections and showroom set their
+    own. The view planes follow.
+  - Two of the game's rules go by size on the screen and showed less in a wider view. 0x1E3290 (loose objects:
+    autocross cones, CWorldCollObj) takes the tangent of the whole angle: at 40%, half the cones were gone on the
+    first autocross's start line (1,333 drawn a second for 2,635). 0x1FA7B0 (a car's size, for its level of detail)
+    counted the width: rivals fell to the simplest model at 15 m at 40%, and at 11 m with ULTRAWIDE at 32:9, since 0.2
+    (Xbox: 23 m). Both are asked with the camera's own view now.
+  - **Car detail** (`cardetail`): each car draws one of four models (render object +0x858), picked by 0x1FA630 through
+    the table at 0x1FA790, by the car's draw mode (+0x874: 2 the player's, always the first; 3 rivals', second to
+    fourth by size, 0.15 / 0.06 / 0.05; 4 the mirror's, always the fourth). HIGH points mode 3 (0x1FA798) at "always
+    the second". All four are loaded and share their vertices, so no memory, and dents show on each. In a pack: 1,692
+    draws for 1,531; uncapped driving within the noise (134.5 / 139.4 FPS for 137.5 / 133.9). The first model looks
+    the same from outside and costs more (111).
+  - **Shadow quality** (`shadows`): a tent filter one Xbox texel wide over the finer map (shaders.c, TK_SHADOW), for
+    the 2x2 blend of the Xbox's texels, which steps at a low sun. A shader constant (texscale.w), so switching
+    compiles nothing. (2 x scale + 1) squared reads a pixel: at 4X (5120x2880) about 0.5 ms a frame on an RTX 4090, 2X
+    a twelfth.
+  - **FSR 3** gets the race's own field of view and far plane (forza_view; 0x554EFC, 5,230 in races, 3,000 in the
+    file), and its depth as a projection writes it: races are w-buffered, depth = distance / far. Near is 10 cm for
+    both, not the game's 1 cm (0x554EF8), which would leave the depth no precision. 12 pictures at speed, old and new
+    values in turn: no difference to see or measure. DLSS's depth is as it was.
+  - Tried and dropped, no difference to see: the scenery's detail distances (0x554BC4), its small-object limit,
+    painted lines further (0x5E0884 / 88), reflections to 200 m (0x554EF4), the mirror's detail (0x554E60), rivals'
+    shadows. Not to try: 0x48CD3C and 0x554EF8 (each shared by two rules), 0x5E0868 (draws thin things as lines). Left
+    as an idea: the game's own mip bias (-0.6; road lines -2.6), which sampler() ignores: slightly sharper asphalt,
+    may shimmer.
+  - Not tried: split screen (the game scales the camera's own FOV first, so it should hold), a real controller on the
+    launcher's third tab.
+- **Own music (#41), done 2026-12-23** (runtime/music.c; `python tools/test_music.py` checks it without the game):
+  - The game's own support for soundtracks ripped on an Xbox is intact, so everything but the files is still its: menus,
+    pause menu, shuffle, next and previous, fades, volume. XFindFirstSoundtrack / Next (0x265CDF, 0x265CC0),
+    XGetSoundtrackSongInfo (0x265D96) and XOpenSoundtrackSong (0x265FBE) get the folders of music\ added after what
+    hdd\Partition1\TDATA\FFFE0000\MUSIC\ST.DB lists (an Xbox's own; tried with a hand-made one). For our songs
+    WmaCreateDecoder (0x411E76) returns an object of ours with the decoder's methods, fed by a thread that reads the file
+    with Media Foundation into two seconds of 44.1 kHz stereo. No .ogg or .opus: Media Foundation opens neither here.
+  - No method may fail: XACT stops the soundtrack for good on an error, while an ended song starts the next. So a
+    file that does not play is one second of silence, and a line in the log (by number: crash reports quote it).
+  - The game asks for the decoder's status only until its first yes, then takes two packets at once: it is told yes at a
+    second of sound. At the first few KB, 1 to 5 in 100 songs that are not MP3 began with a hole of up to 165 ms.
+  - The game drops a part-filled packet (16 KB, 93 ms). On a PC with every core busy, Media Foundation's hand-overs from
+    thread to thread made decoding slower than real time and left such holes; MFRegisterPlatformWithMMCSS cured it
+    (4 busy threads on 2 cores: 2.5-22x real time before, 105-1000x after; the per-reader attribute did nothing).
+  - The profile kept the choice as a place in the list, which moves as folders come and go: ForzaAudioSave / Load
+    (0x77450, 0x774A0) keep one of ours as a hash of its folder's name, top bit set.
+  - Heard and measured: the disc's menu music as an MP3 and a FLAC matches the original at 32-40 dB up to 5 kHz, once
+    ENHANCED AUDIO's widening is allowed for. The disc's songs are about as loud as modern ones (-9.6 LUFS on average).
+  - The game's own ways, left as they are: song names are never shown, "Music Order: Normal" is a shuffle that repeats,
+    and the list is read once, at start. A keyboard has no key for next and previous in a race.
+- **Two older bugs seen on the way, fixed 2026-12-23** (the owner's yes):
+  - **A Recomp Settings row ignored presses for 1.2 s after each one, and took 0.64 s to change.** The game opens every
+    chosen row as a page (0x121110: UIManager push of the row's holder, 0x98B60), and one with none to show pops again:
+    the menu's +0xD8 goes 1 (takes input), 0x10 (its way out, 630 ms), 0x20, 8 (its way in, 520 ms), 1.
+    hle_ForzaRowChosen does the job of our rows that open no page right there. 30 of 30 quick presses count, within
+    ~15 ms (2 to 4 of 5 before); the click still sounds, the two whooshes of the way out and in do not. Two things had
+    leaned on the delay (the review found them): the key that chose a CONTROLLER BUTTONS row was still down and gave
+    up its wait (read_keyboard now ignores keys held when one begins, as for DRIVING KEYS), and YES, QUIT would have
+    closed the game with A down, a fresh press of PLAY to the launcher behind it, so that row keeps its way out.
+  - **The race showed bright at the pause menu's left and top edge.** D3D adds 17/32 of a pixel to every position (the
+    viewport's offset, 320.53125), which the NV2A's sixteenths round to the pixel's middle, so a quad from 0 fills the
+    first column. Drawn 1 to 6 times larger it left out one to three host columns, in every mode. The vertex shader's
+    end now takes a flat draw's edge at 0.53125 to the border (w == 1, ui.w: surfaces without anti-aliasing only; with
+    it, as in the menus, D3D adds 1/32, and 0.53125 is the outline of Select Car's row, which vanished in the first
+    try). Not everything by half a pixel: the game draws other full-screen quads from -0.5 on purpose.
+- **Steering wheels (beta, #27)** (L): **built 2026-12-23**, see "Steering wheels (#27)" above for how. It uses the game's own
+  wheel mode instead of pre-compensating the pad's.
+- **HDR (experimental)** (L): **built 2026-12-23**, see "HDR (requested 2026-11-08)" above for how. It keeps the game's own
+  light past white instead of stretching the SDR picture, so it needed no HUD mask. The owner's
+  verdict, 2026-12-23: looks good, so the Auto values and the curve stay as they are.
+- **Additions:** shader warm-up, **done 2026-11-15** (render.c "shader warm-up": each keyed miss's generator inputs,
+  the program to FINAL with vf and mv, or psh_methods' Kelvin words masked to what psh_key reads, go to
+  shadercache/inputs.bin once they rebuild the identical source; at start a below-normal thread rebuilds them under
+  the GPU lock and compiles what the cache lacks; _SH_DENYWR so a second instance keeps nothing; SHADERWARM=0 off.
+  Windows: 253 records, 165 compiled in 2.4 s before the intro, the race 0 compiles (29 without). Deck: 196 of 277
+  in 3.8 s, car select and race 0 (157 and 39 without, a 2.4 s freeze at car select). Reviewed: two instances
+  splicing records and texture bits multiplying records, both fixed. Starts warm from the update after 0.4.0) and D3D11 GPU
+  timestamps in FPSLOG; "Report this problem", **done 2026-12-24** ("Problem reports", below); first-run settings from the GPU, **done
+  2026-12-24** ("Starting settings", below); the cursor hidden while racing, **done 2026-12-24**
+  (WM_SETCURSOR over the picture while mouse_use() and the game is in front; present() posts WM_APP + 1 when that changes and
+  the window puts the mouse where it is, since Windows asks for the cursor only when the mouse moves. No capture, unless
+  MOUSE LOOK is on. build/firstrun/cursor.py asks the window without touching the mouse; realmouse.py uses the real one, once
+  nobody is at the PC). Stretch, cut first: mouse look (#7, done 2026-12-24, above; was: if forcing RX=0.5 shows the look follows the
+  stick in proportion) and ultrawide menus option 2.
+- **Phase 0, fixes and housekeeping:** #31 (log the adapter's name before D3D11CreateDevice; a switch forcing
+  g_kring_ok / g_vring_ok to 0 and a race with FPSLOG; ClearView at RENDER_FL=110); #29 tested at 940x700 and wide,
+  long and short notes, wheel, keys and the pad; g_rows in hle_forza.c is bounded (row(); 255 slots); the
+  launcher's Settings has its third tab (Display, Graphics, Game & sound; done 2026-12-23); #32 **done 2026-12-23**
+  (texpack.py's esrgan(): goes by the "vk... failed" lines, since Real-ESRGAN exits 0 after some of them, and retries
+  once with -t 64 -j 1:1:1). Then the diagnosed issues below.
+- **Order:** phase 0; scope experiments behind env vars, half a day each ((a) FreeCam / HideHUD / paused replay,
+  (b) LODSCALE=4 A/B, (c) PROJLOG of 0x1DA620's callers, (d) 0x597E0 and TESTWHEEL, (e) HDR GetDesc1 and a race
+  frame's draw order, (f) mouse RX=0.5); shader warm-up; wheel core; the shared hook, PNG writer
+  and mouse capture, then graphics options; Photo Mode; Report button and first-run picks; HDR; force feedback and
+  stretch items; feature freeze; release (new trailer: free-camera sweeps, wide FOV, 32:9; Medal sound, music off).
+  About 6-7 weeks. Cut order: ultrawide menus, mouse look, HDR (to 0.4.x), force feedback, detail distance.
+- **Still to ask when each comes up:** Photo Mode keys, folder (Pictures\Redline Recompiled?) and default size; the
+  FOV range and which cameras; "heavy" on 4x detail; HDR tuning sessions; first-run picks; the
+  #30 follow-up post; the third tab's name; recomplauncher.json (an unfilled RecompLauncher skeleton for this repo, #44; never commit it as it is).
+
+### Open GitHub issues, diagnosed 2026-12-23
+All 32 open issues and the closed ones, each diagnosed from the code and then challenged by a second reader. The full
+diagnoses (evidence, patches, tests) are in `build/issues/*.json`, tried patches in `build/issues/tried/` (local, not
+in git). Read an issue's "check" part before its "diagnosis": it corrects it. Nothing below is built yet unless it
+says so, and nothing was answered or closed on GitHub.
+
+**1. Crash loading a race, "guest heap exhausted"** (#37 #42 #48 #52 #54 #66 #67, and #17, whose 0.2.0 fix was
+partial). **Fixed 2026-12-23** (not released)
+- Cause: every ended guest thread kept its stack and TLS (~64 KiB; each track preview, race load and replay starts
+  one or more) and every deleted fiber its stack (132 KiB): 7 to 72 MB in the seven reports. Each 4 KiB VirtualAlloc
+  also strands 60 KiB: 39 to 54 MB of holes in the reports, so 480p on 128 MiB had little to spare from the start.
+- Fix: thread_proc and hle_DeleteFiber free them; each voice slot keeps its 32-byte guest sound object (a new one per
+  sound went towards the 49,152 blocks past which guest_alloc stops recording and nothing can be freed again);
+  192 MiB in every video mode; and a MEM_RESERVE that can't fit is refused, so that XAPI's heap, which doubles its
+  reservations (1, 1, 2, 4, 8, then 16 MB), halves it and tries again (0026BCDA) where guest_alloc ended the game.
+- Measured with build/heaptest/loop.py (local: a muted copy with its own saves that races, quits and starts again,
+  logging UILOG's heap numbers), live MB with the race loaded.
+  - Before: +0.27 MB every arcade race, +0.35 every career race, ~+1 with 12 track previews before each. After: 64.8,
+    64.7 and 65.2, the same over 13, 15 and 8 races, with a flat heap top (once the game's own heap has grown its one
+    8 MB step, in race 1 to 7).
+  - Both builds cut to 112 MiB, Hot Lap: the old one crashed on its 3rd and its 5th race (want 1000 and want 4B8000,
+    the reports' own requests), the fixed one ran 8 races, top flat at 110.0 MB, until the time was up.
+  - By the reports' own numbers all seven sessions fit now; the tightest (#37, 1080) has 25 MB left.
+  - A build that reported every use of a released sound: none in 11 races (arcade, Hot Lap, career). Race sound
+    recorded before and after (wav.now): the same level and spectrum within the spread between races.
+  - The refusal: with the 8 MB step refused by force the game took 4 MB and raced on. 480p with everything above 75 MB
+    (races at 142-179 MB, across the old 128 MiB end): menus, grid and races look as before.
+  - A whole 3-lap race at 1080 (AUTODRIVE) to its results, its replay and back to the menu: +0.3 MB, all look right
+    (but #43 showed in the replay's TV camera: a sure way to see it).
+    At 1080i on 2026-12-24: garage, tuning, upgrades, paint shop, layers and Buy Cars, 94.6 to 94.8 MB live on every one,
+    the same after each; a split-screen race 95.6. Room left of the 192: 88 to 89 MB. (The white strip right of Buy Cars'
+    photos is the game's own: the same at 480p.)
+- The 64 KiB alignment must stay: the game's operator delete (000595B0) picks the allocator from a bitmap at 0x589920
+  with one bit per 64 KiB. That is what broke the page-aligned try (the lead under #17 above). The full cure is
+  VirtualAlloc in its own range, 0x10000000-0x20000000, if the holes ever matter again.
+- Next wall: kernel_alloc never frees (thread objects, events, files): 2.6 MB of 16 used by #48's session, so 6 or 7
+  such sessions without closing the game. Reusing closed objects needs a reference count first (k_NtDuplicateObject
+  hands out the same address); KERNEL_SIZE 0x04000000 is the stopgap.
+
+**2. Sound: opponents too loud, buzz on engines** (#53 #34 #38, PR #50): **fixed 2026-12-23**
+- hle_IDirectSound_GetOutputLevels cleared 0x90 bytes; the structure is 0x40 (the library copies 16 dwords, 003F1CC5).
+  The rest wiped the game's own opponent volume cut behind it, every update: 300 (3 dB) for each car heard but one, at
+  0x575A74 (set at 0001E222, used at 0001E4A3). Read in Arcade races with 5 cars heard: own cut / opponents' cut
+  3 / 0 dB before, 3 / 12 dB now (0x575A58, 0x575A5C; cars heard 0x57D358).
+- Xbox ADPCM has 64 samples a block, not 65 (ADPCM_FRAMES): a buzz at the block rate, and everything 1.5% slow.
+- Plain sounds start 6 dB down (DirectSound's default headroom of 600, default_headroom). Cars, music and videos all
+  do: SetHeadroom(0) (Bink 003AEE2E, a voice stream 002BCDC6, XACT 004351C8) was never called from start to race. So
+  this changes no balance, as first thought (the intro video fell by the same 6.0 dB), but puts 6 dB less into our
+  limiter. Samples above 0.9 of full scale in the first 20 s of a race: 16-19% before (3 races, rms -4.3 to -4.7 dB),
+  0.1-1.4% now (8 races, both compilers, rms -8.9 to -11.0 dB). The limiter still bends the loudest moments. The
+  achievement sound, ours, went down by the same 6 dB.
+- The owner compared 20 s recordings from before and after (2026-12-23): "a lot better".
+- From PR #50 (mafph): the resampler's taps before a loop's start read its end. Not its distance curve (the game's own
+  library computes ours) nor its pack normalisation (it lowers the player's car with the rest).
+- mixer_selftest covers the block length, the headroom and the loop's seam.
+- Still open, only if players still hear noise: SetFilter first (the disc has the filters on: 0x2EE20 is
+  FC = 4096 log2(2 sin(pi fc / 48000)), 0x2EE80 the resonance), then SetEG's fades and gain steps at mix-block edges
+  (clicks), then XACT's 3D sources (crowds and trackside ambience play at any distance: Set3DVoiceData is a stub).
+  Details: build/issues/sound.json and pr50.json, "check" first.
+
+**3. Small and sure**
+- #43 picture in the top-left corner on the replay's TV cameras at 720p and 1080i, **fixed 2026-12-23**. Three faults
+  of the depth-of-field pass (0004D9D0; on when 0x588B50 is 3). Its quad addresses its blurred picture in that picture's
+  own texels, where the front end's quads use 480-line ones: texture() tells them apart by the largest u. It reads the
+  depth buffer as A8R8G8B8 to look the blur up (depth_bytes). And its third unit takes the first's colour, not the
+  second's (0x1E78, SET_SHADER_OTHER_STAGE_INPUT). build/heaptest/dofpoke.py switches the blur on in a test race.
+  That fix turned the first two start-up pictures yellow for 4 s (the owner saw it; never released), **fixed 2026-12-24**:
+  the game loads them, A8R8G8B8 too, into the memory its depth buffer gets, so they were taken for the depth of field's read
+  and a cleared depth buffer (FFFFFF00) was shown. depth_bytes now waits until a draw has written depth there (`rewritten`).
+  build/firstrun/film.py films a start; build/firstrun/tv.py the replay's cameras (the blur is right at 480p, 720p, 1080i).
+- Pixel shader records in shadercache/inputs.bin are read whatever their number of registers: with 0x1E78 added to
+  psh_methods, every older one was refused, so its shader was cleared from the cache and compiled again in the race.
+- #69 crash in a menu: texture.c's two mallocs are checked, **done 2026-12-23**: the texture is left out until it can be
+  read, and the log says so. What used the memory is unknown (fatal_exit logs it now, below), so keep it open.
+- #65 redline.exe started by itself, **done 2026-12-23**: with no argument and no game\ here it takes the launcher's
+  game folder (launcher.ini), and says what to do if that has no Forza.xbe. A box without a crash report.
+- #39 Alt+Tab, **done 2026-12-23**: keys pressed with Alt, Ctrl, Shift or Windows are not a menu's, and pads (and their
+  rumble) are the game's only while it is in front. In a race what is held counts again at once on return: waiting for
+  its release, as menus do (but for the left stick), would cut the throttle at every focus blip.
+- #40 a silent download, **done 2026-12-23**: watch_silence stops it on Cancel, or after 60 s without a byte (30 would
+  break slow virus scanners), then fetch runs curl, 3 times 60 s. Not curl's own --retry: it obeys a server's
+  Retry-After, however long. The update check uses the same download(). Tested against a local server that goes silent,
+  answers 503, or holds the file back 40 s, with Cancel at each point.
+- #64 start-up, **done 2026-12-23**: 6.4 of its 8 s are three splash screens on fixed timers (0x491558, 0x4914B0); a key
+  or button skips them, also one pressed before load_xbe: 5.5 s sooner at the intro. The copyright screens stay for everyone else.
+- The crash box and report took the log's last line for the error, whichever thread wrote it. Now the last one without a
+  [tag]: an error's line must not start with one (render.c's two did).
+- Build, **done 2026-12-23**: analysis files, the unpacked game and downloads are written whole or not at all (.part, then
+  renamed; Forza.xbe last, so its presence means the rest is there). xiso_extract.py runs again over an unpacked folder
+  while the image is there: over the same image's Forza.xbe it adds only what is missing (and the last file there, if it is the start of the
+  disc's), else nothing (0.08 s).
+  `python tools/test_xiso_extract.py` checks it on a made-up image. "Can't write here" and "this disc image is
+  incomplete" have their own messages. A folder nobody may write in: `icacls DIR /deny NAME:(WD,AD)` ((W) blocks
+  running the exe too).
+- Crash report, **done 2026-12-23**: the log's last line says how full the game's, Windows' and the graphics card's
+  memory is (log_memory), and names are taken out as whole words only: out of the middle of words, a short one could be
+  read off the gaps. The log no longer names the driver profile (achieve.c), which can begin with the Windows user name.
+  `python tools/crash_report_test.py` checks the report.
+- Problem reports, **done 2026-12-24**: runtime/report.h, shared by the game (report_game in main.c: a crash, Recomp Settings >
+  REPORT A PROBLEM, STEERING WHEEL > TELL US HOW IT WORKS) and the launcher (report_stopped: a build or Make 4x textures
+  that stopped). The launcher's log is kept in build\build.log. Measured on GitHub: signed out, the address is wrapped, encoded
+  again, in the sign-in page's own (6,867 characters work, 6,987 give an error 500; the
+  owner signed in from a real report on 2026-12-24 and the form was still filled in), so report_open keeps to 4,000 and
+  6,500 and drops the log's oldest lines first. A log line may be UTF-8 (zig) or in Windows' code page (Python, the
+  game), and Python's messages double the backslashes. Folders are hidden longest first, as one may be inside another, and
+  read both as UTF-8 and in the code page (in 1251 or 936 a name can pass for other letters). Settings and devices have
+  their own limits (1,200 letters each; a wheel with pedals, shifter and handbrake needs 820), so the crash's lines stay. Not hidden: mod folder names, and names of folders
+  elsewhere that only a log line mentions. CRASHREPORT_FILE=<path> writes the address there instead of opening it.
+  Reviewed twice: 16 findings, all fixed, among them a moved port's old folder in a crash's "at" lines, the Downloads folder on
+  another drive, and a wheel's "found" line lost once its buttons were set.
+- Starting settings, **done 2026-12-24**: launcher.cpp starting_settings(), just before the compile step of a new player's
+  first build. Own memory of the card the game will pick: from 5500 MB 1080i, 2x, 16x; from 3500 MB 1080i, 1x, 16x; the
+  rest the old defaults (built-in graphics, no driver yet, software renderer, and Wine, where DXVK calls no card's memory
+  shared). "6 GB" cards report a little under 6144. The owner picked these three groups. A new player has no finished build
+  (0.1.0 made a .lib, then the exe; since 0.2.0 the exe comes first and the DLL last), no hdd folder beside the disc's files
+  and at most `language` in recomp.ini. When in doubt the settings stay.
+  - Race start, 1280x720 window, on a Ryzen's 2-unit Radeon, the PC busy: 480p 2x 60 fps (85-102 uncapped), 1080i 1x 58-60,
+    1080i 2x 39-43. Steam Deck 1080i 2x: 53. RTX 4090 1080i 2x: 89-125 uncapped. Nothing between those was measured: a
+    race on a real 4 GB and a 6 GB card would settle the limits.
+  - `python tools/test_starting_settings.py` checks the groups and ten kinds of existing folder; 12 sabotages of the
+    code were each caught. Tried with real builds: a fresh folder (then Play: 1920x1080 frames, scale 2), RENDER_GPU=low,
+    an update from 0.2.3, and saves beside the disc. Reviewed: 6 findings, 5 real, all fixed.
+  - For the release: clean-pc-test.ps1 never presses Build, so it doesn't show this; Sandbox sees the host's card.
+- Found while reviewing 1, never seen to happen, **done 2026-12-23** (built, never called): TlsFree (0030449F) walks the
+  process's thread list at KPROCESS+8, which thread_env_init left 0 instead of pointing at itself, so a call would crash
+  (its callers are the network library's: 00292CE0, 00292EA0).
+- Rows that wrapped onto the next one, **done 2026-12-23**: a list row's two controls (screen + 0x1C30 + 0x108 and 0x10C)
+  hold their text's box, {x, y, w, h}, at 0x130: -51, 0, 253, 60 for ours. The layout file UIFullScreenMenu sets it when
+  the page opens and again after each choice that opens no page (no UIManager::Switch then), so widen_rows() looks
+  whenever a row's text is asked for (hle_ForzaStringLookup) and makes it 45 wider. That holds 24 letters where 20 fitted. BUTTON PROMPTS: STEAM
+  DECK has 26, so the game's menu says PROMPTS. Pictures of every page: build/heaptest/loop.py's mode `settings` (local).
+
+**4. Measure first**
+- #51 stops above 60 FPS, **fixed 2026-12-23**: the graphics card's queue grew without limit, since nothing paced the
+  port to it (Present never waits). pace_mark() puts an event query after each present, two at most: while the one before
+  last is not done (render_behind) the vblank thread leaves its present out (g_owed) and the game's next frame waits
+  for the card, then for that present, 2 s at most. One after the other: waiting for both at once let 0.5 new pictures
+  a second through, since at scale 4 a present alone takes the Radeon ~50 ms and leaves it behind again; without the
+  second wait a third of the frames were drawn and never shown. A present left out holds the game's vblank interrupt too
+  (not at 30 FPS, whose clock counts them): D3D shows its next queued frame on each, so a card just too slow lost frames
+  (the Radeon at 90, scale 3: 78 drawn a second, 43 shown; now 63 and 62).
+  Seen in the game on the PC's integrated Radeon (RENDER_GPU=low), 1080i, new pictures a second in the intro's race
+  (build/heaptest/pace.py): 144 at scale 2: before 39-144, or stuck at 0.5-2; now 137-144. 144 at scale 4: now 12-22.
+  60 at scale 4: before none, with an 8 s stop; now 11-22. In a race against 7 cars at 90, scale 3: before 2-6, now 12,
+  two of three presents repeating the last picture (not presenting those would leave the card more time; not tried).
+  The RTX 4090: 144 of 144 with FSR 1 and DLSS, 60 of 60 at the defaults, minimised for 6 s and back.
+  A game frame DLSS or FSR 3 never saw counts in the next one's motion (Snapshot.nth, frame_inputs' steps).
+- Below 36 FPS at 144 (30 at 120) races ran in slow motion: a frame's step was held to 4 vblanks at every rate. Now to
+  1/15 s, which is those 4 at 60.
+- #57 the AI runs once a physics step: 60 a second at 30 and 60 FPS, as on the Xbox, but 144 at 144 (0xB28E0).
+  **Measured 2026-12-23, left as it is**: 8 races each at 60 and 144 (one track, class D, 3 laps) end within 1.5% of
+  each other, with the same braking points, speeds and time off the track. What differs at 144: a real braking builds up
+  2.2 times faster (10-90% in 57 ms, not 125), the AI pumps the brake inside a braking more often (1.9 a car-minute, not
+  0.4), and it starts passing about half again as often, mostly for under 0.5 s. More car contact wasn't shown, but up to
+  1.7 times isn't ruled out. Low priority; not looked at: whether the AI's brake lights flicker at 144. If it's ever
+  wanted: hook only the brake ramp 0x24CFB0 and make its factors follow the step, rising 1 - 0.75^(60*dt), falling
+  1 - 0.5^(60*dt), dt at race+0x84. Local: build/heaptest/airate/ (run.py, both.py), airatecheck/.
+- #38 4x textures, **done 2026-12-23** but for the stutter: texextract.py's NOPACK leaves out the dials and icons
+  (hud_m*, hud_k*, hud_1st3rd) and the 85 pictures of 2048 and up (21 of them came out smaller than the disc's), and
+  its SOFT names the 92 menu backgrounds (bkgd_*), whose upscale is held between the darkest and the lightest of the
+  3x3 pixels around each (clamp(): no scratch lines). They go to dump/nopack.txt and dump/soft.txt. A pack is of this kind
+  when it has a v2.txt; without one the launcher offers "Update 4x textures", and texpack.py moves only the files on
+  those two lists that are older than the pack's aliases.txt to build\replaced_textures (never deletes: a player's own
+  copied in can carry an older date) and remakes the backgrounds.
+  Stutter on some tracks: maybe the budget (Nurburgring's set is up to 7.5 GiB) or
+  track streaming; ask for FPSLOG. ReShade flicker: not reproduced.
+- **Decals** (the last comment on closed #28, never answered), **fixed 2026-12-23**: one layer, the AEM logo, had other logos
+  under it. The game draws every logo at the same address (01348300), each in its own height (AEM 128x39), and its
+  square quad reads past that for the border colour (alpha 0). target() only ever grows a target, so the rows below
+  held older logos: texture() now hands out just the surface last drawn (target_copy) when a texture has its exact
+  size. Seen at 480 and 1080; nothing in a race goes that way. At 1080 the thumbnails of the layers (64x64 cells in
+  2048x64 strips) were stretched as if they were a screen: pgraph_surface asks render_is_screen. A missing depth
+  surface is not the test for that: it broke the HUD. A car saved before keeps the bad picture until its design is
+  saved again (inferred). Local: build/heaptest/decals/ (start.py, do.py, before_after.png, final_hd.png).
+
+**5. Already fixed for 0.4.0:** #31 #35 #51 #55 (and closed #33 #36 #49, a GTX 750 Ti, which is an 11_0 card), #29 (a real
+controller still to try), #32, the race-loading crash (#37 #42 #48 #52 #54 #66 #67), and #39 #40 #43 #64 #65. Put
+"Fixes #n" for them in the release commit, as earlier releases did. Not for #53, #34 and #38: the loud opponents are
+fixed, but all three also report hiss or crackle (#38 stutter and textures too), so ask them to try 0.4.0 before
+closing. Nor for #69: it no longer crashes there, but what used up the memory is unknown.
+**6. Features:** #41 own music (done 2026-12-23, above: "Fixes #41" in the release commit), #27 wheels (done 2026-12-23, a beta: ask the reporter to try 0.4.0, don't close it), #7 a note for mouse steering, #44 RecompLauncher.
+**To file (seen 2026-12-23, not tried on one):** redline.exe imports MFPlat.dll and MFReadWrite.dll (video.c, music.c), so on
+Windows N, which has neither until the Media Feature Pack is installed, it should not start at all. Next step: load them
+when needed, or have the launcher check and say what to install.
+**Three older faults, fixed 2026-12-24** (seen that day, reproduced first; in 0.3.0 too, no issue filed):
+- Split screen made two of the screen's surfaces again 30 times a second each and logged a line each time (1,100 in one short
+  race, 16 MB an hour; 0.3.0's crash report, the log's last 4 KB, would have been nothing else; report_log leaves such
+  lines out since 2026-12-23). The game draws half the screen's height into the
+  screen's own surface, with a depth of that size, then all of it, every frame; render_draw's #26 fix and target()'s growing
+  undid each other. Now the two sizes take turns (a Target whose `depth` is WAITING). The pictures are the same to the pixel at
+  480p 2x, 1080i 1x, ultrawide and HDR; #26's case, forced again (the icon's target made 160x240), still saves the icon.
+  Tried and dropped: growing the depth to the colour's size instead. Less code, but the scene then blends the row under each
+  half into its light and draws a dark line there. Also learnt: D3D's debug layer calls a depth larger than the
+  colour invalid (every race at scale 1 has it, the AA scene's), but NVIDIA and AMD both draw it right.
+- FSR 1 never ran at 480p 2x in the window the game first opens (1706x960): the picture was rounded down to 959 lines, one
+  less than the frame. Rounded to the nearest now, and a picture a line or two short
+  gets the frame's own lines (225%, ULTRAWIDE). Dragged to a screen of another scaling, the window keeps its picture's size
+  to the pixel (WM_GETDPISCALEDSIZE; Windows scales the frame along and 1706x960 came back as 1705x958).
+- redline.exe didn't tell Windows it knows about display scaling: on a 4K screen at 150% it drew 2560x1440 in fullscreen and
+  Windows enlarged that. It is per-monitor aware now. recomp.ini's window_w and window_h stay as at 100%, so a window saved
+  by an earlier version keeps its size on the screen. More pixels to fill there, so a little more work for the card.
+- Where the window opens: window_x and window_y are real pixels, so window_dpi (that screen's scaling) is saved with them, or a
+  window left half off a scaled screen lost its place. Without a usable place (none, one saved under another scaling, or its
+  title bar on no screen) the window is shrunk to the work area and moved inside (1706x960 is 2133x1200 at 125%, too big for
+  1080p; 0.3.0 too). build/firstrun/place.py checks twelve cases on this PC's three screens; a real 1080p laptop at 125% is
+  still to try. Not covered: a smaller screen at the same scaling looks like a window left half off the screen on purpose.
+**7. Waiting for the reporter:** #45 (word for word a 0.1.0 bug, fixed in 0.2.0: which version?), #30 (no log).
+**8. Not our code:** #46 #47 (decalpack.py and a macOS build, from someone's fork).
+**9. The owner's answer:** #73, andskj99 asks to publish a mod of the port, "Redline Recompiled: Nocturne". MIT allows it.
+Worth asking for: a name that doesn't read as official, and our own rule, no game exe or game files in it. The mod's
+author also offers a list of about 30 problems in 0.3.0.
+
+### Parked: Steam Deck and Linux
+The owner put this on the back burner on 2026-12-23 and will come back to it. It is not part of 0.4, and nothing public
+may promise it (README's FAQ: "Not yet"). The code stays in: it does nothing on Windows (the Deck prompts wait for a
+Deck's pad or SteamDeck=1, the Proton paths for Wine), and Windows gained from it (shaders compiled 3 times faster, the
+warm-up, the motion-vector table that could hang a race).
+- **Works:** the Windows-built game, copied to the Deck and run under GE-Proton 11-6 outside Steam: menus, races to
+  their results at 84-90 new frames a second at the default settings (480p x2), the Deck's own button prompts in code
+  (never confirmed on its screen by the owner).
+- **What blocks a release: the player's build.** (1) The launcher unpacks with tar.exe / curl.exe, which a Proton
+  prefix lacks: a built-in unzip, 2-3 h. (2) `zig cc` does not start under Wine: try a newer zig first (a download to
+  approve), else zig clang / lld-link with the recorded flags (1.5-3 days) or llvm-mingw.
+- **Own music (#41) under GE-Proton 11-12** (seen 2026-12-23): only 44.1 kHz stereo MP3, M4A, WAV and WMA are right. Wine's
+  source reader does not resample as Windows' does: 48 kHz MP3 and M4A play 8% slow, FLAC and 48 kHz WAV are silent.
+  runtime/music.c would have to take the decoder's own format and convert it.
+- **Never tried:** real Game Mode, Steam's own Proton, the launcher with the pad alone, a whole build on the Deck.
+- **Start here:** build on Windows, copy build\redline.exe and build\forza_recomp.dll to ~/redline-test/build on the
+  Deck (its copy is from 2026-11-15, before the last shader cache clean-up fixes), then tools/deck/: deckrun.sh runs
+  the game, deckdrive.py drives a lap, warmtest.sh checks the shader warm-up; shbench.c and shcreate.c time and create
+  shaders under Proton (`zig cc -O2 -target x86_64-windows-gnu`, shcreate with -ld3d11); symvar.py, symrva.py and
+  symaddr.py name addresses from the PDB. They were rebuilt from the session's log on 2026-12-23 (they parse and
+  compile; not run on the Deck since: ~/redline-test there has the originals).
+- **Findings, as written at the time** (owner, 2026-11-14: "probe first, add if it works"; the owner has a
+  Deck, tested over SSH). Known blockers: the launcher unpacks with %SystemRoot%\System32\tar.exe and falls back to
+  curl.exe, neither in a Proton prefix (needs a built-in unzip); zig 0.14.1's `zig cc` failed under Wine 10 (retry
+  under Proton with stdin/stdout left as None: Wine can't hand Windows pipes to an ELF child); isinf in shaders.c
+  (Wine 10's HLSL compiler lacks it; GE-Proton11-12's has it). Works under GE-Proton: the 4 GiB placeholder memory
+  and representative generated HLSL. If it ships, linux-test.ps1 -Proton gates every release after it.
+  **2026-11-14, on the owner's Deck** (OLED, Bazzite, GE-Proton 11-6; build copied over SSH to ~/redline-test,
+  run by deckrun.sh outside Steam): the Windows-built game runs. Fixed on the way: (1) vkd3d's HLSL compiler has
+  no SV_DepthLessEqual, so compile() retries with SV_Depth (69043b1); (2) it made 11 new frames a second: gil_yield
+  read QueryPerformanceCounter at every SAFEPOINT while a thread waited, 121 ns a call under Proton against 17 on
+  Windows (a small timing loop, not kept), so the holder spent its time in the clock and the DPC thread and thread 0027EEE0
+  (a work queue that waits on an event with a 1 s timeout) got half the lock; a "lock clock" thread now publishes
+  g_ms_now each ms and SAFEPOINT reads that: 90 of 90 frames a second at the attract demo and title. Test
+  switches added on the way: GILLOG names each holder's guest start, DPCLOG counts DPC routines, TIMERLOG lists
+  timers. **The build under Proton** (probe in WSL, GE-Proton 11-12): Python, capstone, find_functions and lift run
+  (byte-identical output); `zig cc` fails ("unable to find zig self exe path": Wine returns \??\Z:\ from
+  NtQueryObject, zig 0.14.1 wants \Device\), though `zig clang` / `zig lld-link` run; no tar.exe or curl.exe in a
+  prefix (Python's zipfile works). Smallest fixes: miniz in the launcher instead of tar (2-3 h); for zig, a newer
+  pin (0.15.x, unverified, a download to approve), llvm-mingw under Wine (6-10 h), or zig clang/lld-link with the
+  recorded flags (1.5-3 days). Still to check on the Deck: Game Mode/gamescope, the launcher with the pad alone,
+  URLDownloadToFile, Steam's own Proton.
+  **Later on 2026-11-14, the owner's first races** (b28e14f, 93f957e, 1908125): (3) the race start froze for good
+  with FSR 3: the AA resolve's shader still compiling (~0.3 s each under vkd3d), the scene unresolved for frames,
+  prev_constants' probe spun on a full table (g_mv_draws 4421 read from /proc/<pid>/mem; symbols via
+  tools\deck\symvar.py); it starts over at 3/4 now; (4) vertex shaders took vkd3d ~420 ms (car select froze 12.9 s
+  for 38): the generic vfetch and the v/r/o arrays (even literal-indexed) were the cost; per-format fetch and plain
+  variables, 21.5 ms (tools\deck: shbench.exe times D3DCompile, shcreate.exe also creates each through DXVK
+  with a pause, `proton run` with WINEDEBUG=err+msvcrt); (5) the game then closed at the title: DXVK's dxbc-spirv
+  asserts (spirv_builder.cpp:4363) on vb.Load2/3/4 as vkd3d compiles them, so single loads. Result, Arcade race
+  from an empty shader cache: car select one 1.3 s pause (47 shaders), the pre-race screen one 1.0 s (98, on
+  workers), the race to its results at 90 shown and ~45-68 new frames a second, nothing over 20 ms after the
+  first seconds. The owner's Deck had videomode=1080 at scale 2 (3840x2160, supersampled, so no FSR 3 or motion
+  vectors) and the push buffer took ~11 ms a frame (~3 on the desktop) on the GPU thread, which holds the guest
+  lock: the next thing for the Deck's frame rate. The Deck's pad is 28DE:1205 to SDL (Desktop Mode, outside Steam).
+  **The race frame rate, first look** (tools\deck\deckdrive.py drives a Free Run lap on the Deck through
+  TESTKEYS and UILOG, as build\hotlap.ps1 does on Windows; `--gamescope` nests it in gamescope 3.17): FPSLOG's push
+  buffer ms is per present and wall time; the sampling profiler (build\prof.now, now safe under Proton: it stops at
+  Wine's ntdll and at the edge of the thread's stack) shows the GPU thread 54% of a core, the main guest thread 40%,
+  both waiting much of the rest, and vblank_watch spending 52% of a core in Wine's WaitForVBlank. GILLOG: the DPC
+  holds the guest lock ~49% of the time, presenting; PRESENTLOG=1 splits a present: 4.6 of its 5.2 ms are DXVK's
+  Present (Desktop Mode's Xwayland, FIFO; DXVK's presenter thread 61% in vkAcquireNextImageKHR), under the guest
+  and GPU locks. Render scale 1 cut presenting to 3.4 ms but left ~53 new frames a second. Tried and dropped: the
+  frame latency waitable object (DXVK signals it only inside Present: 1.5 frames shown a second) and skipping
+  repeated presents in a race (57-60 new frames, longer worst ones).
+  **The answer: the GPU, at those settings.** In gamescope the same (Present 4.7 ms, 52 new frames). By video mode
+  and render scale (VIDEOMODE / RENDERSCALE overrides), the same lap: 480p x2 (1280x960, FSR 3) 84-90 new frames,
+  Present 0.03 ms, the DPC holding the guest lock 9%; 720p x1 (1280x720, FSR 3) 83-89; 1080i x2 (3840x2160, shrunk)
+  53, Present 4.6 ms; 720p x2 (2560x1440, FSR 3 at that size) 39. DXVK's Present waits for the GPU, and does it
+  holding the guest and GPU locks (a host presenter thread blocking outside them would let the game's logic run
+  meanwhile, but not lift the GPU's ceiling: not done). The defaults (480p x2) suit the Deck; the owner's had 1080i.
+  vblank_watch no longer runs under Wine: its WaitForVBlank is DXVK's sleep-and-spin to the next refresh by the
+  rate, no real vblank (52% of a core), and the emulated vblank keeps its own clock, as with no output (480p laps:
+  90 new frames, worst 12.5-13.6 ms, as before). At 90 frames the GPU thread is the busiest (76-79% of a core;
+  texture hashing ~2.2 ms of its ~10.5 per present): the next limit. The Deck sleeps after a few idle minutes (test
+  keys are no input): run laps under `kde-inhibit --power --screenSaver` with the session's D-Bus (systemd-inhibit
+  wants a password over SSH), detached (setsid nohup), as the Wi-Fi drops for a minute after each wake.
 
 ### Next steps
 0. **Draws work** (branch feat/nv2a-draws): pgraph.c (Kelvin state, vertex assembly), shaders.c (vertex programs
@@ -1101,9 +1636,9 @@ Not for 0.1: Xbox Live (never), System Link, DES.
    psh_generate declares each unit as the view kind that is bound (tex_kind in pgraph.h); a unit that cannot be
    decoded gets a black dummy of its kind.
    **Sound plays** (2026-11-02). hle_dsound.c is now a software mixer: every buffer and stream is a voice read from
-   guest memory (16-bit/8-bit PCM, Xbox ADPCM: 36-byte IMA blocks per channel, 4-byte channel interleave, 65
-   samples: the header's sample plays too, the only reading under which the game's wave banks run on smoothly
-   across blocks; with 64 every boundary jumped, a buzz at the block rate), linearly resampled to 48 kHz with
+   guest memory (16-bit/8-bit PCM, Xbox ADPCM: 36-byte IMA blocks per channel, 4-byte channel interleave, 64
+   samples: the header's and 63 nibbles, the last nibble being padding; until 2026-12-23 it was played too, a buzz at
+   the block rate), linearly resampled to 48 kHz with
    SetVolume (1/100 dB), SetPitch (1/4096 octave from 48 kHz) / SetFrequency, play and loop regions, mix bins
    (SetMixBins/SetMixBinVolumes and the descriptors' lpMixBins; each stereo side takes its loudest bin, centre 0.707,
    LFE 0.5, effect sends dropped), and the volumes of the mixin buffers it feeds through SetOutputBuffer. A soft
@@ -1135,8 +1670,10 @@ Not for 0.1: Xbox Live (never), System Link, DES.
    - Cones: inside 110/220/360 degrees, outside 360, -300 outside: linear in dB between the half-angles.
    - All of it, like distance and mix bins, multiplies down the SetOutputBuffer chain (3D is set on the mixins).
    Not modelled: reverb (SetI3DL2Listener is never called, so there is no room to send to), SetFilter (38k calls,
-   modes 2/3 = ParamEQ/"multi" with four 16-bit hardware coefficients of unknown format, e.g. BAB9 0999 A828 CB4B),
-   envelopes (menus only: near-instant attack/release), LFOs and headroom (never set).
+   modes 2/3 = ParamEQ/"multi" with four 16-bit hardware coefficients, e.g. BAB9 0999 A828 CB4B: the low-pass is in
+   "2. Sound" of the to-do list, the EQ's gain is not decoded),
+   envelopes (all 160 car sounds: attack and release 1) and LFOs. These first calls are the pre-race camera's: in the
+   race itself lDirect is 0, and max distances are 90 m for rivals, 136 for the player's car, 175 for its tyres.
    **Select Car showroom** (2026-11-02): the 3D car rendered after the texture work, but floated on black. The
    screen draws the car mirrored (the reflection, culling the other face), a full-screen fade and the floor quads
    (shadow), then NV097_CLEAR_SURFACE with flags 0x83 (depth, stencil and only alpha) before the real car.
@@ -1172,10 +1709,10 @@ Not for 0.1: Xbox Live (never), System Link, DES.
    Assists, Starting Grid, a race at Silverstone (HUD, track map, bloom); the same at 1080.
    1080 needs more memory: its back buffers take ~25 MB more than 720p's, and loading a race exhausted the 128 MiB
    guest heap ("want 1000", 25 MB free in 423 fragments; 88 MB of it XPhysicalAlloc'd pools). With VIDEOMODE 1080
-   guest RAM is 192 MiB (GUEST_RAM_END is now g_ram_end; the write-combined alias must end below the NV2A
+   guest RAM is 192 MiB (since 2026-12-23 in every video mode; the write-combined alias must end below the NV2A
    registers, 0xF0000000 + RAM <= 0xFD000000). D3D hard-codes its memory DMA contexts for a 128 MiB devkit (limit
    0x07FFAFFF at 0x3C1393..0x3C14A9), though its offsets go higher ("bad DMA access: context 3 offset 085E1000"), so
-   hle_CMiniport_CreateCtxDmaObject raises that limit to the RAM's end when there is more. A 1080 race keeps real
+   hle_CMiniport_CreateCtxDmaObject raises that limit to the RAM's end. A 1080 race keeps real
    time (race clock 20.5 s over 20.8 s of wall time, ~59 frames presented a second; the profiler's "90 frames/s
    flipped" counts display start writes, which 1080i makes more of).
    (`build/hd_path.ps1`, `build/hd_grid.ps1 -Mode n`.)
@@ -1189,7 +1726,8 @@ Not for 0.1: Xbox Live (never), System Link, DES.
    - A menu screen's constructor adds items with 0x199580(label, description, icon, factory, 0) (or 0x198AA0 with an
      icon object): label and description are LocStrings {own text, -, string table 0x5BB308, u16 id}, the icon is an
      index into the screen's icon bundle (ico_Main.xpr, ico_main_options.xpr), and the factory is a function
-     returning the next screen. Selecting the item calls it (holder 0x197BA0); no screen counts as coming back.
+     returning the next screen. Selecting the item calls it (holder 0x197BA0); no screen counts as coming back
+     (1.2 s; our rows that open none skip it, hle_ForzaRowChosen).
    - The main menu is 0x35B040 (items 218 ARCADE RACE .. 232 OPTIONS, ids held in u16 globals 0x4AFE98..), Options
      0x15A870 (0x2160 bytes, made by 0x35AE60). The list shows six rows and scrolls for a seventh.
    - Text is resolved whenever drawn by StringTable::Lookup (0x340C0); hle_ForzaStringLookup answers ids from
@@ -1314,7 +1852,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
    project of its own.
    **Texture packs** (texpack.c, tools/texpack.py): a texture's key is a hash of its guest bytes (palette included),
    colour format and size. Every folder under build\textures\ except dump\ and icons\ is a pack of
-   <key>.png/.jpg files of any size; textures\icons\<keyboard|xbox|playstation|other>\ hold per-device ones.
+   <key>.png/.jpg files of any size; textures\icons\<keyboard|xbox|playstation|other|steamdeck>\ hold per-device ones.
    Replacements load on a worker thread (WIC, box-filtered mips; the D3D11 device is free-threaded) and replace the
    original once ready; unnormalised (rect) textures keep the original's coordinate scale. TEXTURE DUMP (texdump,
    TEXDUMP) writes each texture's top level once to textures\dump\<key>.dds as decoded (DXT blocks or BGRA); a
@@ -1447,9 +1985,28 @@ Not for 0.1: Xbox Live (never), System Link, DES.
      read after the scene's draws), both are copied off under that frame's address, with the frame's jitter, and the
      next frame's jitter and constants begin. render_present finds them by the address it shows.
    - At present the motion and depth are taken to the frame's size (the scene is drawn twice as wide, for the game's
-     anti-aliasing) and handed, with the composed frame (HUD included), to up12.cpp. Never smaller than the input: a
+     anti-aliasing) and handed, with the frame (without its HUD: below), to up12.cpp. Never smaller than the input: a
      frame larger than the window is anti-aliased at its size (DLAA) and then shrunk. Once per game frame; a frame
      shown again reuses its result. Frames without a scene (menus) keep FSR 1.
+   - The HUD's layer (render.c Hud, hud_draw, hud_frame). HUD and menu draws have no jitter, and under them lie the scene's
+     motion and depth: an upscaler took their edges for moving ones. So what is drawn without jitter after the last jittered
+     draw is drawn twice: into the game's surface as ever, and into a layer as large as the upscaler's output (premultiplied;
+     its alpha is what is left of the picture below). The first such draw copies the surface as it is (`clean`), the upscaler
+     gets that copy, and temporal() lays the layer over its result, so lettering is as sharp as the window. A race draws its HUD
+     on the frame, after the one full-screen triangle that brings scene and glow there. A menu with a car draws itself on the
+     scene, before that triangle: it is drawn a second time, from the scene without the menu. A draw that reads a render target
+     (the replay cameras' depth of field, a dialog's blurred backdrop) is made of the jittered scene: part of the picture, and
+     the layer starts over after it; so it does after a draw it cannot hold (depth or stencil test, other blending; none seen).
+     Creating build/up.now saves the parts too: up_color (picture), up_hud (layer), up_frame (the game's own frame with both).
+     build/final/layer.py (not in git) checks that they add up, still.py and label.py that the lettering keeps still.
+     A frame's layer counts only while every draw that writes colour there goes into it too (hud_only): the menus without a car
+     use the last scene's two buffers, and a layer kept from there showed the old picture for a frame or two when the window came
+     back from the taskbar (build/final/rs.py). The layers' textures (59 MB at 480p x2 to 672 MB at 1080i x3 with HDR at 4K) go
+     when the upscaler is switched off. Not done: a menu with a car opens its layer two or three times a frame and uses the last.
+     An ultrawide 1080i frame in a window half its size gets no upscaler (g_supersampled), so no layer either.
+     Measured 2026-12-24 at 480p x2 in a race, two pictures apart, on the yellow LAP and RACE labels: mean change with DLSS 10.4 ->
+     0.4 of 255, with FSR 3 10.8 -> 0.4; their outlines 27-28 -> 2; the pause menu with FSR 3 up to 5 pixels -> 0. Switched in a
+     race between all four upscalers and HDR on and off (19 times): the lettering is in each of the next 12 pictures.
    Both run on a D3D12 device on the same GPU (by LUID): AMD ships FSR for DirectX 12 and Vulkan only, and NGX's
    D3D11 path, which shares textures with CUDA, filled a 128x128 tile of the output with an RGBA8 target and showed
    a texture from the pack with RGBA16F. The devices share the frame, depth, motion and output textures (NT

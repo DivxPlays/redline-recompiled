@@ -1,7 +1,8 @@
 /* Host audio output: 48 kHz float through WASAPI (shared mode, the default device), pulled from a mix callback on
  * its own thread: stereo, or with SPEAKERS on AUTO and a 5.1 or 7.1 device, the game's 5.1 (on 7.1 the back pair
- * plays from the sides and, softer, the back). Without a device the callback still runs on a 10 ms timer, so
- * whatever paces itself by playback (stream packets) keeps real time. */
+ * plays from the sides and, softer, the back). When that device goes away or changes, or another becomes the default,
+ * the default one is opened anew. Without a device the callback still runs on a 10 ms timer, so whatever paces itself
+ * by playback (stream packets) keeps real time. */
 #define COBJMACROS
 #include <windows.h>
 #include <mmdeviceapi.h>
@@ -20,6 +21,8 @@ static const GUID g_clsid_enumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D,
 static const GUID g_iid_enumerator = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
 static const GUID g_iid_client = {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
 static const GUID g_iid_render = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}};
+static const GUID g_iid_watch = {0x7991EEC9, 0x7E89, 0x4D85, {0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0}};
+static const GUID g_iid_unknown = {0, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
 
 static void (*g_mix)(float *out, uint32_t frames, int channels);
 static int g_mixed = 2, g_device = 2; /* channels mixed (2 or 6) and sent to the device (2, 6 or 8) */
@@ -51,8 +54,8 @@ static void record(const float *buf, uint32_t frames) {
 
 /* the achievement sound (render.c's pop-up), as the owner chose it: the first 3.5 s of the game's own fanfare
  * (FanFare in media\Audio\UISounds.xwb, Xbox ADPCM, 44.1 kHz stereo), read from the player's disc the first time,
- * faded in over 10 ms and out over its last 0.8 s, at -6 dBFS peak (x0.55), resampled to 48 kHz and added to the
- * front pair. Without the bank, silence */
+ * faded in over 10 ms and out over its last 0.8 s, at -12 dBFS peak (x0.275, 6 dB down like the game's own sounds:
+ * hle_dsound.c's default_headroom), resampled to 48 kHz and added to the front pair. Without the bank, silence */
 static float *g_chime;
 static uint32_t g_chime_n;
 static volatile LONG g_chime_pos = -1;
@@ -75,16 +78,16 @@ static void chime_make(void) {
         if (strncmp((const char *)d + names + i * name_size, "FanFare", name_size)) continue;
         uint32_t m = meta + i * meta_size, fmt = U32(m + 4), off = U32(m + 8), len = U32(m + 12);
         uint32_t ch = (fmt >> 2) & 7, rate = (fmt >> 5) & 0x3FFFF, blocks = len / (36 * 2), want = rate * 7 / 2;
-        if ((fmt & 3) != 1 || ch != 2 || rate < 8000 || (uint64_t)wave + off + len > (uint64_t)size || blocks * 65 <= want) break;
-        int16_t *pcm = malloc((size_t)blocks * 65 * 2 * sizeof(int16_t));
+        if ((fmt & 3) != 1 || ch != 2 || rate < 8000 || (uint64_t)wave + off + len > (uint64_t)size || blocks * ADPCM_FRAMES <= want) break;
+        int16_t *pcm = malloc((size_t)blocks * ADPCM_FRAMES * 2 * sizeof(int16_t));
         g_chime_n = (uint32_t)((uint64_t)want * AUDIO_RATE / rate);
         float *out = pcm ? malloc((size_t)g_chime_n * 2 * sizeof(float)) : NULL;
-        for (uint32_t b = 0; out && b < blocks; b++) adpcm_block(d + wave + off + b * 72, 2, pcm + b * 65 * 2);
+        for (uint32_t b = 0; out && b < blocks; b++) adpcm_block(d + wave + off + b * 72, 2, pcm + b * ADPCM_FRAMES * 2);
         for (uint32_t k = 0; out && k < g_chime_n; k++) {
             double at = (double)k * rate / AUDIO_RATE;
             uint32_t s = (uint32_t)at;
             float fr = (float)(at - s), t = (float)k / AUDIO_RATE, left = (float)(g_chime_n - k) / AUDIO_RATE, x;
-            float g = 0.55f / 32768 * (t < 0.01f ? t / 0.01f : 1) * (left < 0.8f ? (x = cosf((0.8f - left) / 0.8f * 1.5707963f)) * x : 1);
+            float g = 0.275f / 32768 * (t < 0.01f ? t / 0.01f : 1) * (left < 0.8f ? (x = cosf((0.8f - left) / 0.8f * 1.5707963f)) * x : 1);
             for (int c = 0; c < 2; c++) out[2 * k + c] = g * ((1 - fr) * pcm[2 * s + c] + fr * pcm[2 * (s + 1) + c]);
         }
         free(pcm);
@@ -117,17 +120,17 @@ static void pull(float *buf, uint32_t frames) {
         }
 }
 
-/* no device: mix into scratch at the rate wall time advances */
+/* no device: mix into scratch at the rate wall time advances, for half a second (then the device is tried again) */
 static void run_timer(void) {
     static float scratch[8 * 4800];
     LARGE_INTEGER f, t0, t;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);
-    for (uint64_t done = 0;;) {
+    for (uint64_t done = 0; done < AUDIO_RATE / 2;) {
         Sleep(10);
         QueryPerformanceCounter(&t);
         uint64_t due = (uint64_t)(t.QuadPart - t0.QuadPart) * AUDIO_RATE / f.QuadPart;
-        while (done < due) {
+        while (done < due && done < AUDIO_RATE / 2) { /* not all of the time the PC slept */
             uint32_t n = due - done > 4800 ? 4800 : (uint32_t)(due - done);
             pull(scratch, n);
             done += n;
@@ -135,22 +138,40 @@ static void run_timer(void) {
     }
 }
 
-static DWORD WINAPI audio_thread(void *p) {
-    thread_name("audio");
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    IMMDeviceEnumerator *en = NULL;
+/* Windows calls these on a thread of its own when devices change; another default device sets g_moved. (Asking for the
+ * default device once a second instead took the audio thread 3 to 5 ms each time.) */
+static volatile LONG g_moved;
+static HRESULT STDMETHODCALLTYPE watch_query(IMMNotificationClient *me, REFIID id, void **out) {
+    *out = !memcmp(id, &g_iid_watch, sizeof *id) || !memcmp(id, &g_iid_unknown, sizeof *id) ? me : NULL;
+    return *out ? S_OK : E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE watch_ref(IMMNotificationClient *me) { return 1; } /* never freed */
+static HRESULT STDMETHODCALLTYPE watch_state(IMMNotificationClient *me, LPCWSTR id, DWORD state) { return S_OK; }
+static HRESULT STDMETHODCALLTYPE watch_device(IMMNotificationClient *me, LPCWSTR id) { return S_OK; }
+static HRESULT STDMETHODCALLTYPE watch_default(IMMNotificationClient *me, EDataFlow flow, ERole role, LPCWSTR id) {
+    if (flow == eRender && role == eConsole) g_moved = 1;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE watch_property(IMMNotificationClient *me, LPCWSTR id, const PROPERTYKEY key) { return S_OK; }
+static IMMNotificationClientVtbl g_watch_calls = {watch_query, watch_ref, watch_ref, watch_state, watch_device, watch_device,
+                                                  watch_default, watch_property};
+static IMMNotificationClient g_watch = {&g_watch_calls};
+
+/* plays on the default device until it goes away or changes (an error) or another becomes the default (S_OK) */
+static HRESULT play_device(IMMDeviceEnumerator *en, HANDLE ev) {
+    static int speakers = -1, opened;
     IMMDevice *dev = NULL;
     IAudioClient *ac = NULL;
     IAudioRenderClient *rc = NULL;
-    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
-    UINT32 size = 0;
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (SUCCEEDED(hr)) hr = CoCreateInstance(&g_clsid_enumerator, NULL, CLSCTX_ALL, &g_iid_enumerator, (void **)&en);
-    if (SUCCEEDED(hr)) hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev);
+    UINT32 size = 0, pad;
+    BYTE *buf;
+    g_moved = 0; /* before asking, so a change from here on is seen */
+    g_mixed = g_device = 2;
+    HRESULT hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev);
     if (SUCCEEDED(hr)) hr = IMMDevice_Activate(dev, &g_iid_client, CLSCTX_ALL, NULL, (void **)&ac);
     WAVEFORMATEX *mixf = NULL; /* the device's own channel count decides surround; SPEAKERS=6 forces 5.1 (testing:
                                 * Windows folds it down for a stereo device) */
-    int speakers = cfg_get("SPEAKERS", "speakers", 0);
+    if (speakers < 0) speakers = cfg_get("SPEAKERS", "speakers", 0);
     if (SUCCEEDED(hr) && SUCCEEDED(IAudioClient_GetMixFormat(ac, &mixf)) && mixf) {
         if ((speakers == 0 && mixf->nChannels >= 6) || speakers == 6) g_mixed = 6, g_device = mixf->nChannels >= 8 && speakers == 0 ? 8 : 6;
         CoTaskMemFree(mixf);
@@ -171,20 +192,32 @@ static DWORD WINAPI audio_thread(void *p) {
     if (SUCCEEDED(hr)) hr = IAudioClient_GetBufferSize(ac, &size);
     if (SUCCEEDED(hr)) hr = IAudioClient_GetService(ac, &g_iid_render, (void **)&rc);
     if (SUCCEEDED(hr)) hr = IAudioClient_Start(ac);
-    if (FAILED(hr)) {
-        fprintf(stderr, "[audio] no output device (%08lX): mixing silently\n", (unsigned long)hr);
-        g_mixed = g_device = 2;
-        run_timer();
-    }
-    fprintf(stderr, "[audio] WASAPI %u Hz, %d channels, %u-frame buffer\n", AUDIO_RATE, g_device, size);
-    for (;;) {
+    if (SUCCEEDED(hr) && opened++ < 50) /* a device that fails again and again does not fill the log */
+        fprintf(stderr, "[audio] WASAPI %u Hz, %d channels, %u-frame buffer\n", AUDIO_RATE, g_device, size);
+    while (SUCCEEDED(hr) && !g_moved) {
         WaitForSingleObject(ev, 100);
-        UINT32 pad;
-        BYTE *buf;
-        if (FAILED(IAudioClient_GetCurrentPadding(ac, &pad)) || pad >= size) continue;
-        if (FAILED(IAudioRenderClient_GetBuffer(rc, size - pad, &buf))) continue;
+        if (FAILED(hr = IAudioClient_GetCurrentPadding(ac, &pad)) || pad >= size) continue;
+        if (FAILED(hr = IAudioRenderClient_GetBuffer(rc, size - pad, &buf))) continue;
         pull((float *)buf, size - pad);
         IAudioRenderClient_ReleaseBuffer(rc, size - pad, 0);
+    }
+    if (rc) IAudioRenderClient_Release(rc);
+    if (ac) IAudioClient_Release(ac);
+    if (dev) IMMDevice_Release(dev);
+    return hr;
+}
+
+static DWORD WINAPI audio_thread(void *p) {
+    thread_name("audio");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    IMMDeviceEnumerator *en = NULL;
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HRESULT said = S_OK, hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) hr = CoCreateInstance(&g_clsid_enumerator, NULL, CLSCTX_ALL, &g_iid_enumerator, (void **)&en);
+    if (SUCCEEDED(hr)) IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, &g_watch);
+    for (;; said = hr, run_timer()) {
+        if (en) hr = play_device(en, ev);
+        if (FAILED(hr) && hr != said) fprintf(stderr, "[audio] no output device (%08lX): mixing silently\n", (unsigned long)hr);
     }
 }
 

@@ -153,7 +153,7 @@ void crypto_selftest(void) {
     sha1_final(&s, got);
     if (memcmp(got, want, 20)) {
         fprintf(stderr, "crypto: SHA-1 self-test failed\n");
-        exit(8);
+        fatal_exit(8);
     }
 }
 

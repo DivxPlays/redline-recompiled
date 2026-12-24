@@ -2,7 +2,8 @@
  * atlas of 18x18 glyphs (found by its texture-pack key, below), the same glyph wherever a prompt names a button.
  * While the keyboard was the last thing used its button glyphs become key caps with the menu keys bound to them; with
  * a PlayStation pad its symbols and names; with an Xbox One/Series pad the names of the buttons standing in for the
- * original's Black, White, Start, Back and triggers. The replacement is the atlas at 4x, those cells redrawn with GDI
+ * original's Black, White, Start, Back and triggers; with a Steam Deck its light letters on dark buttons, R1 L1 R2 L2,
+ * View and Menu. The replacement is the atlas at 4x, those cells redrawn with GDI
  * (4x4 supersampled), made again whenever the device or a key binding changes.
  */
 #define COBJMACROS
@@ -118,11 +119,16 @@ static void draw(HDC dc, int mask, int device, int button, int w, int h) {
         if (!mask) label(dc, name, RGB(15, 15, 15), x0 + s / 7, y0 + s / 6, x1 - s / 7, y1 - s / 4);
         return;
     }
-    if (device == DEV_PLAYSTATION && button <= BTN_Y) { /* the face buttons: a dark disc and the coloured symbol */
+    if ((device == DEV_PLAYSTATION || device == DEV_DECK) && button <= BTN_Y) { /* the face buttons: a dark disc and the
+                                                                                  * coloured symbol, or the Deck's light
+                                                                                  * letter (its buttons have no colours) */
         fill(dc, COL(RGB(235, 235, 235)), 1, cx - r, cy - r, cx + r, cy + r, 0);
         fill(dc, COL(RGB(25, 25, 25)), 1, cx - r + s / 14, cy - r + s / 14, cx + r - s / 14, cy + r - s / 14, 0);
         int k = r * 9 / 20, t = s / 8;
-        if (button == BTN_A) {
+        if (device == DEV_DECK) {
+            static const wchar_t *const abxy[] = {[BTN_A] = L"A", [BTN_B] = L"B", [BTN_X] = L"X", [BTN_Y] = L"Y"};
+            if (!mask) label(dc, abxy[button], RGB(235, 235, 235), cx - r / 2, cy - r / 2, cx + r / 2, cy + r / 2);
+        } else if (button == BTN_A) {
             POINT a[2] = {{cx - k, cy - k}, {cx + k, cy + k}}, b[2] = {{cx + k, cy - k}, {cx - k, cy + k}};
             stroke(dc, COL(RGB(124, 178, 232)), t, a, 2, 0);
             stroke(dc, COL(RGB(124, 178, 232)), t, b, 2, 0);
@@ -145,18 +151,37 @@ static void draw(HDC dc, int mask, int device, int button, int w, int h) {
                                                  [BTN_START] = L"\x2261", [BTN_BACK] = L"SH"};
     static const wchar_t *const xb[BTN_COUNT] = {[BTN_BLACK] = L"RB", [BTN_WHITE] = L"LB", [BTN_LT] = L"LT", [BTN_RT] = L"RT",
                                                  [BTN_START] = L"\x2261", [BTN_BACK] = L"\x29C9"};
-    const wchar_t *name = (device == DEV_PLAYSTATION ? ps : xb)[button];
+    const wchar_t *name = (device == DEV_XBOX ? xb : ps)[button]; /* the Deck's shoulders and triggers: R1 L1 L2 R2 */
     fill(dc, COL(RGB(235, 235, 235)), 0, cx - r, cy - r, cx + r, cy + r, s / 3);
     fill(dc, COL(RGB(30, 30, 30)), 0, cx - r + s / 14, cy - r + s / 14, cx + r - s / 14, cy + r - s / 14, s / 3);
+    if (device == DEV_DECK && (button == BTN_START || button == BTN_BACK)) { /* Menu and View, drawn: Proton's stand-in
+                                                                             * for Segoe UI Symbol may lack them */
+        if (mask) return;
+        int k = s / 6, t = s / 13;
+        if (button == BTN_START) /* Menu: three lines */
+            for (int i = -1; i <= 1; i++) {
+                POINT l[2] = {{cx - k, cy + i * k * 3 / 4}, {cx + k, cy + i * k * 3 / 4}};
+                stroke(dc, RGB(255, 255, 255), t, l, 2, 0);
+            }
+        else { /* View: two squares, the front one over the back one's corner */
+            int q = k * 3 / 4, d = k / 3;
+            POINT b[4] = {{cx - q - d, cy - q - d}, {cx + q - d, cy - q - d}, {cx + q - d, cy + q - d}, {cx - q - d, cy + q - d}};
+            POINT f[4] = {{cx - q + d, cy - q + d}, {cx + q + d, cy - q + d}, {cx + q + d, cy + q + d}, {cx - q + d, cy + q + d}};
+            stroke(dc, RGB(255, 255, 255), t, b, 4, 1);
+            fill(dc, RGB(30, 30, 30), 0, f[0].x, f[0].y, f[2].x, f[2].y, 0); /* the plate's colour hides the overlap */
+            stroke(dc, RGB(255, 255, 255), t, f, 4, 1);
+        }
+        return;
+    }
     if (!mask && name) label(dc, name, RGB(255, 255, 255), cx - r + s / 6, cy - r + s / 5, cx + r - s / 6, cy + r - s / 5);
 #undef COL
 }
 
-/* which cells a device redraws: the keyboard all, the PlayStation all but the d-pad, Xbox One/Series pads the
- * buttons the original Xbox pad names differently */
+/* which cells a device redraws: the keyboard all, the PlayStation and the Steam Deck all but the d-pad, Xbox
+ * One/Series pads the buttons the original Xbox pad names differently */
 static int redrawn(int device, int button) {
     if (device == DEV_KEYBOARD) return 1;
-    if (device == DEV_PLAYSTATION) return button < BTN_LEFT;
+    if (device == DEV_PLAYSTATION || device == DEV_DECK) return button < BTN_LEFT;
     return device == DEV_XBOX && button >= BTN_LT && button < BTN_LEFT;
 }
 
