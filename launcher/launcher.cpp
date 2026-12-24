@@ -33,6 +33,7 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <math.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -58,6 +59,7 @@
 #define WM_DONE (WM_APP + 2) /* wParam: 1 built */
 #define WM_STEP (WM_APP + 3) /* the build moved to another step */
 #define WM_UPDATE (WM_APP + 4) /* the update check found a newer release (g_update_*) */
+#define WM_MODSCAN (WM_APP + 5)
 #define REPO "DivxPlays/redline-recompiled"
 
 /* The build's tools, fetched on the first Build from their makers' own downloads, checked against the SHA-256 pinned
@@ -121,6 +123,8 @@ static const char *const g_pack_step_names[] = {"Getting the texture tools", "Re
 static const int g_pack_weight[] = {2, 8, 90}; /* percent of the whole: the upscaling is nearly all of it */
 #define PACK_STEPS 3
 static volatile LONG g_sub_done, g_sub_total; /* the step's own progress ("progress: a/b" lines); total 0: none */
+static int g_mod_merge_failed;
+static char g_mod_fail_line[512];
 static int g_pack_failed;                     /* the last Make 4x textures stopped (g_fail_line says why) */
 
 /* ---------------- the build ---------------- */
@@ -440,6 +444,33 @@ static DWORD run(const char *cmd) {
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess), CloseHandle(pi.hThread);
     if (job) CloseHandle(job);
+    return g_cancel ? 1 : code;
+}
+
+/* like run(), but writes the command's stdout/stderr to logfile and returns its exit code;
+ * the caller can then read logfile to learn what went wrong. Blocks until done. */
+static DWORD run_sync(const char *cmd, const char *logfile) {
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE hFile = CreateFileA(logfile, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return 1;
+    STARTUPINFOA si = {sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = si.hStdError = hFile;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    char line[4096];
+    snprintf(line, sizeof line, "cmd /d /s /c \"%s\"", cmd);
+    SetEnvironmentVariableA("PYTHONUNBUFFERED", "1");
+    if (!CreateProcessA(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, g_root, &si, &pi)) {
+        CloseHandle(hFile);
+        return 1;
+    }
+    CloseHandle(hFile);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess), CloseHandle(pi.hThread);
     return g_cancel ? 1 : code;
 }
 
@@ -899,6 +930,204 @@ static void choose(int iso) {
     set_source(path);
 }
 
+/* The order slots and enabled keys are shared with runtime/file.c. */
+#define MANAGER_MODS 24
+static char g_mgr_names[MANAGER_MODS][64];
+static int g_mgr_on[MANAGER_MODS], g_mgr_count, g_mgr_page, g_report_page;
+static char g_report[512][768], g_scan_cmd[MANAGER_MODS * (MAX_PATH + 4) + 1024];
+static int g_report_count, g_report_stale = 1, g_report_failed;
+static volatile LONG g_scan_busy;
+
+static void manager_paths(char *game, char *mods) {
+    game_dir(game);
+    if (!game[0]) snprintf(game, MAX_PATH, "%s\\game", g_root);
+    snprintf(mods, MAX_PATH, "%s\\..\\mods", game);
+}
+
+static void manager_key(const char *name, char *key) {
+    snprintf(key, 80, "mod_%s", name);
+    for (char *p = key + 4; *p; ++p) if (!isalnum((unsigned char)*p)) *p = '_';
+}
+
+static int manager_name_cmp(const void *a, const void *b) {
+    return _stricmp((const char *)a, (const char *)b);
+}
+
+static void manager_load(void) {
+    char game[MAX_PATH], mods[MAX_PATH], pattern[MAX_PATH];
+    manager_paths(game, mods);
+    snprintf(pattern, sizeof pattern, "%s\\*", mods);
+    char names[MANAGER_MODS][64];
+    int count = 0, used[MANAGER_MODS] = {0};
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.' &&
+                count < MANAGER_MODS && strlen(fd.cFileName) < sizeof names[0])
+                strcpy(names[count++], fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    qsort(names, count, sizeof names[0], manager_name_cmp);
+    g_mgr_count = 0;
+    for (int slot = 0; slot < MANAGER_MODS; slot++) {
+        char key[40], name[64];
+        snprintf(key, sizeof key, "mod_order_%02d", slot);
+        GetPrivateProfileStringA("recomp", key, "", name, sizeof name, g_rini);
+        for (int i = 0; i < count; i++) if (!used[i] && !_stricmp(name, names[i])) {
+            strcpy(g_mgr_names[g_mgr_count++], names[i]);
+            used[i] = 1;
+            break;
+        }
+    }
+    for (int i = 0; i < count; i++) if (!used[i]) strcpy(g_mgr_names[g_mgr_count++], names[i]);
+    for (int i = 0; i < g_mgr_count; i++) {
+        char key[80];
+        manager_key(g_mgr_names[i], key);
+        g_mgr_on[i] = GetPrivateProfileIntA("recomp", key, 1, g_rini) != 0;
+    }
+    g_mgr_page = g_report_page = g_report_count = 0;
+    g_report_stale = 1;
+}
+
+static void manager_save(void) {
+    for (int i = 0; i < MANAGER_MODS; i++) {
+        char key[40];
+        snprintf(key, sizeof key, "mod_order_%02d", i);
+        WritePrivateProfileStringA("recomp", key, i < g_mgr_count ? g_mgr_names[i] : "", g_rini);
+    }
+    g_report_stale = 1;
+}
+
+static DWORD WINAPI manager_scan_thread(void *) {
+    char log[MAX_PATH];
+    snprintf(log, sizeof log, "%s\\build\\modscan.log", g_root);
+    DWORD code = run_sync(g_scan_cmd, log);
+    PostMessageA(g_wnd, WM_MODSCAN, code, 0);
+    return 0;
+}
+
+static void manager_scan(void) {
+    if (InterlockedCompareExchange(&g_scan_busy, 1, 0)) return;
+    char game[MAX_PATH], mods[MAX_PATH], output[MAX_PATH];
+    manager_paths(game, mods);
+    snprintf(output, sizeof output, "%s\\build\\modconflicts.txt", g_root);
+    DeleteFileA(output); /* do not display a previous scan if the process cannot start */
+    int n = snprintf(g_scan_cmd, sizeof g_scan_cmd, "%s tools\\inspect_mod_conflicts.py --game \"%s\" --output \"%s\"",
+                     PYTHON, game, output);
+    for (int i = 0; i < g_mgr_count && n > 0 && n < sizeof g_scan_cmd; i++) if (g_mgr_on[i])
+        n += snprintf(g_scan_cmd + n, sizeof g_scan_cmd - n, " \"%s\\%s\"", mods, g_mgr_names[i]);
+    if (n <= 0 || n >= sizeof g_scan_cmd) {
+        InterlockedExchange(&g_scan_busy, 0);
+        g_report_stale = 1;
+        MessageBoxA(g_wnd, "Mod paths are too long to scan.", "Mods", MB_ICONWARNING);
+        return;
+    }
+    HANDLE t = CreateThread(NULL, 0, manager_scan_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    else InterlockedExchange(&g_scan_busy, 0);
+}
+
+static void manager_scan_done(DWORD code) {
+    InterlockedExchange(&g_scan_busy, 0);
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\build\\modconflicts.txt", g_root);
+    FILE *f = fopen(path, "rb");
+    g_report_count = g_report_page = 0;
+    if (f) {
+        while (g_report_count < 512 && fgets(g_report[g_report_count], sizeof g_report[0], f)) {
+            char *line = g_report[g_report_count++];
+            line[strcspn(line, "\r\n")] = 0;
+        }
+        fclose(f);
+    }
+    if (!g_report_count) snprintf(g_report[g_report_count++], sizeof g_report[0], "Scan failed. See build/modscan.log.");
+    g_report_failed = code != 0;
+    g_report_stale = 0;
+    InvalidateRect(g_wnd, NULL, FALSE);
+}
+
+/* collects enabled mod subdirectories, quoted and space-separated;
+ * returns how many were found */
+static int mod_dirs(char *out, size_t out_n) {
+    char mods_dir[MAX_PATH], game[MAX_PATH];
+    game_dir(game);
+    if (g_source[0]) snprintf(mods_dir, sizeof mods_dir, "%s\\..\\mods", game);
+    else snprintf(mods_dir, sizeof mods_dir, "%s\\mods", g_root);
+
+    WIN32_FIND_DATAA fd;
+    char pat[MAX_PATH];
+    snprintf(pat, sizeof pat, "%s\\*", mods_dir);
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) { out[0] = 0; return 0; }
+
+    int n = 0;
+    out[0] = 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.cFileName[0] == '.') continue;
+        /* Match runtime/file.c's saved mod key and default enabled state. */
+        char key[80];
+        snprintf(key, sizeof key, "mod_%s", fd.cFileName);
+        for (char *p = key + 4; *p; ++p)
+            if (!isalnum((unsigned char)*p)) *p = '_';
+        if (!GetPrivateProfileIntA("recomp", key, 1, g_rini)) continue;
+        char p[MAX_PATH];
+        if (snprintf(p, sizeof p, "%s\\%s", mods_dir, fd.cFileName) >= sizeof p) {
+            FindClose(h);
+            return -1;
+        }
+        size_t len = strlen(out);
+        if (len + strlen(p) + 3 < out_n) {
+            if (len) out[len++] = ' ';
+            snprintf(out + len, out_n - len, "\"%s\"", p);
+            n++;
+        } else {
+            FindClose(h);
+            return -1;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n;
+}
+
+/* runs verify_mod.py on every mod in mods\ before the game starts.
+ * Returns 0 when all enabled mods are valid; otherwise g_mod_fail_line
+ * holds the last problem line and g_mod_merge_failed is set. */
+static int check_mods(void) {
+    char dirs[MAX_PATH * 4];
+    int n = mod_dirs(dirs, sizeof dirs);
+    if (n < 0) {
+        snprintf(g_mod_fail_line, sizeof g_mod_fail_line, "Too many mod paths to check. Shorten the installation path.");
+        g_mod_merge_failed = 1;
+        return 1;
+    }
+    if (n == 0) { g_mod_fail_line[0] = 0; g_mod_merge_failed = 0; return 0; }
+
+    char logf[MAX_PATH];
+    snprintf(logf, sizeof logf, "build\\modcheck.log");
+    char game[MAX_PATH], cmd[sizeof dirs + MAX_PATH + 128];
+    game_dir(game);
+    snprintf(cmd, sizeof cmd, "%s tools\\verify_mod.py --game \"%s\" %s", PYTHON, game, dirs);
+
+    int code = (int)run_sync(cmd, logf);
+    g_mod_merge_failed = code != 0;
+
+    FILE *f = fopen(logf, "r");
+    if (f) {
+        g_mod_fail_line[0] = 0;
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+            snprintf(g_mod_fail_line, sizeof g_mod_fail_line, "%s", line);
+        }
+        fclose(f);
+    }
+    return code;
+}
+
 /* the game, its errors and progress in build\redline.log (the Logs link) */
 static void play(void) {
     char game[MAX_PATH], exe[MAX_PATH], line[MAX_PATH * 2 + 8], dir[MAX_PATH], logp[MAX_PATH];
@@ -907,6 +1136,16 @@ static void play(void) {
     snprintf(dir, sizeof dir, "%s\\build", g_root);
     snprintf(logp, sizeof logp, "%s\\build\\redline.log", g_root);
     snprintf(line, sizeof line, "\"%s\" \"%s\"", exe, game);
+
+    /* pre-flight: verify every mod before the game starts, so a bad merge is
+     * visible here instead of only in the game's log */
+    if (check_mods() != 0) {
+        MessageBoxA(g_wnd, g_mod_fail_line[0] ? g_mod_fail_line
+                                                : "A mod could not be loaded. See build\\modcheck.log.",
+                    "Mods", MB_ICONWARNING | MB_OK);
+        return;
+    }
+
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     HANDLE log = CreateFileA(logp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, NULL);
     STARTUPINFOA si = {sizeof si};
@@ -1033,7 +1272,9 @@ static ULONGLONG g_anim; /* GetTickCount64 at start, for the progress shimmer */
 /* clickable things: ids; the rectangles of this frame (DIPs) */
 enum {
     B_ISO = 1, B_FOLDER, B_BUILD, B_PLAY, B_SETTINGS, B_DETAILS, B_CANCEL, B_DONE, B_SAVES, B_LOGS, B_GAME, B_REBUILD,
-    B_CHANGE, B_UPDATE, B_CHANGELOG, B_TAB0, B_TAB1, B_MODS, B_PACK, B_PACK_GO, B_SET0 = 100 /* + setting: its value; + 50: its left arrow */
+    B_CHANGE, B_UPDATE, B_CHANGELOG, B_TAB0, B_TAB1, B_MODS, B_PACK, B_PACK_GO, B_SET0 = 100,
+    B_MGR_TOGGLE = 300, B_MGR_UP = 330, B_MGR_DOWN = 360,
+    B_MGR_PREV = 390, B_MGR_NEXT, B_MGR_SCAN, B_MGR_REPORT, B_MGR_FOLDER, B_MGR_BACK
 };
 typedef struct {
     int id;
@@ -1337,6 +1578,55 @@ static void draw_pack(float w, float h, float x0, float top) {
     (void)h;
 }
 
+static void draw_manager(float w, float h, float x0) {
+    float cw = w - 2 * x0 > 850 ? 850 : w - 2 * x0;
+    float top = 96, y = 192, rowh = 52;
+    int busy = g_scan_busy != 0;
+    text("Mod Manager", g_f_head, D2D1::RectF(x0, top, x0 + 500, top + 64), C_TEXT);
+    text("Load order runs top to bottom. Later mods win conflicting changes.", g_f_sub,
+         D2D1::RectF(x0, top + 62, x0 + cw, top + 90), C_MUTED);
+    button(B_MGR_BACK, "Back", D2D1::RectF(x0 + cw - 110, top + 12, x0 + cw, top + 52), 1);
+    if (!g_mgr_count) text("No mod folders found.", g_f_body, D2D1::RectF(x0, y, x0 + cw, y + 40), C_MUTED);
+    for (int row = 0, i = g_mgr_page * 5; row < 5 && i < g_mgr_count; row++, i++) {
+        float ry = y + row * rowh;
+        D2D1_RECT_F r = D2D1::RectF(x0, ry, x0 + cw, ry + rowh - 4);
+        rounded(r, 8, rgb(0xFFFFFF, 0.045f), rgb(0xFFFFFF, 0.08f));
+        char label[100];
+        snprintf(label, sizeof label, "%d. %s", i + 1, g_mgr_names[i]);
+        text(label, g_f_label, D2D1::RectF(x0 + 14, ry, x0 + cw - 230, r.bottom), C_TEXT);
+        button(B_MGR_TOGGLE + i, g_mgr_on[i] ? "ON" : "OFF",
+               D2D1::RectF(x0 + cw - 220, ry + 5, x0 + cw - 150, r.bottom - 5), g_mgr_on[i] ? 0 : 2, !busy);
+        button(B_MGR_UP + i, "Up", D2D1::RectF(x0 + cw - 140, ry + 5, x0 + cw - 78, r.bottom - 5), 2, !busy && i > 0);
+        button(B_MGR_DOWN + i, "Down", D2D1::RectF(x0 + cw - 70, ry + 5, x0 + cw - 8, r.bottom - 5), 2,
+               !busy && i + 1 < g_mgr_count);
+    }
+    float by = y + 5 * rowh + 8;
+    button(B_MGR_PREV, "Previous", D2D1::RectF(x0, by, x0 + 100, by + 36), 2, g_mgr_page > 0);
+    button(B_MGR_NEXT, "Next", D2D1::RectF(x0 + 110, by, x0 + 210, by + 36), 2, (g_mgr_page + 1) * 5 < g_mgr_count);
+    button(B_MGR_FOLDER, "Open folder", D2D1::RectF(x0 + 220, by, x0 + 350, by + 36), 2);
+    button(B_MGR_SCAN, busy ? "Scanning..." : "Scan conflicts", D2D1::RectF(x0 + 360, by, x0 + 510, by + 36), 1, !busy);
+    button(B_MGR_REPORT, "View report", D2D1::RectF(x0 + 520, by, x0 + 650, by + 36), 2,
+           !busy && !g_report_stale && g_report_count > 0);
+    text(g_report_stale ? "Scan after changing the order or enabled mods." :
+         g_report_failed ? "Scan failed. Open the report for details." : "Conflict report is up to date.",
+         g_f_small, D2D1::RectF(x0, by + 42, x0 + cw, by + 66), C_MUTED);
+}
+
+static void draw_mod_report(float w, float h, float x0) {
+    float cw = w - 2 * x0 > 850 ? 850 : w - 2 * x0;
+    text("Mod conflicts", g_f_head, D2D1::RectF(x0, 96, x0 + 500, 160), C_TEXT);
+    button(B_MGR_BACK, "Back", D2D1::RectF(x0 + cw - 110, 108, x0 + cw, 148), 1);
+    text("Each line shows the affected member or file and the winning mod.", g_f_sub,
+         D2D1::RectF(x0, 158, x0 + cw, 184), C_MUTED);
+    for (int row = 0, i = g_report_page * 8; row < 8 && i < g_report_count; row++, i++) {
+        float y = 192 + row * 42;
+        text(g_report[i], g_f_small, D2D1::RectF(x0, y, x0 + cw, y + 40), C_TEXT);
+    }
+    button(B_MGR_PREV, "Previous", D2D1::RectF(x0, 540, x0 + 100, 578), 2, g_report_page > 0);
+    button(B_MGR_NEXT, "Next", D2D1::RectF(x0 + 110, 540, x0 + 210, 578), 2, (g_report_page + 1) * 8 < g_report_count);
+    text("Full report: build/modconflicts.txt", g_f_small, D2D1::RectF(x0, 584, x0 + cw, 608), C_MUTED);
+}
+
 static void draw_settings(float w, float h, float x0, float top) {
     top = 96; /* a long page: from just under the logo */
     float cw = w - x0 * 2 > 760 ? 760 : w - x0 * 2, rowh = 34, y = top + 96; /* 13 rows above the footer */
@@ -1414,7 +1704,9 @@ static void draw(void) {
         hit(B_UPDATE, r);
     }
     float top = h * 0.24f < 150 ? 150 : h * 0.24f;
-    if (g_page == 1) draw_settings(w, h, x0, top);
+    if (g_page == 5) draw_manager(w, h, x0);
+    else if (g_page == 6) draw_mod_report(w, h, x0);
+    else if (g_page == 1) draw_settings(w, h, x0, top);
     else if (g_page == 2 && g_news) draw_news(w, h, x0);
     else if (g_page == 3 && !g_busy) draw_pack(w, h, x0, top);
     else draw_main(w, h, x0, top);
@@ -1466,6 +1758,46 @@ static void create_target(void) {
 }
 
 static void click(int id) {
+    if ((g_page == 5 || g_page == 6) && id >= B_MGR_TOGGLE) {
+        if (id == B_MGR_BACK) g_page = g_page == 6 ? 5 : 0;
+        else if (id == B_MGR_PREV) {
+            if (g_page == 5 && g_mgr_page > 0) --g_mgr_page;
+            if (g_page == 6 && g_report_page > 0) --g_report_page;
+        } else if (id == B_MGR_NEXT) {
+            if (g_page == 5 && (g_mgr_page + 1) * 5 < g_mgr_count) ++g_mgr_page;
+            if (g_page == 6 && (g_report_page + 1) * 8 < g_report_count) ++g_report_page;
+        } else if (id == B_MGR_SCAN && !g_scan_busy) manager_scan();
+        else if (id == B_MGR_REPORT && !g_report_stale && g_report_count) g_page = 6;
+        else if (id == B_MGR_FOLDER) {
+            char game[MAX_PATH], mods[MAX_PATH];
+            manager_paths(game, mods);
+            CreateDirectoryA(mods, NULL);
+            open_path(mods, 0);
+        } else if (!g_scan_busy && g_page == 5) {
+            if (id >= B_MGR_TOGGLE && id < B_MGR_TOGGLE + g_mgr_count) {
+                int i = id - B_MGR_TOGGLE;
+                char key[80];
+                manager_key(g_mgr_names[i], key);
+                if (WritePrivateProfileStringA("recomp", key, g_mgr_on[i] ? "0" : "1", g_rini)) {
+                    g_mgr_on[i] ^= 1;
+                    g_report_stale = 1;
+                }
+            } else {
+                int i = id >= B_MGR_DOWN ? id - B_MGR_DOWN : id - B_MGR_UP;
+                int j = id >= B_MGR_DOWN ? i + 1 : i - 1;
+                if (id >= B_MGR_UP && id < B_MGR_DOWN + g_mgr_count &&
+                    i >= 0 && i < g_mgr_count && j >= 0 && j < g_mgr_count) {
+                    char name[64];
+                    strcpy(name, g_mgr_names[i]); strcpy(g_mgr_names[i], g_mgr_names[j]); strcpy(g_mgr_names[j], name);
+                    int on = g_mgr_on[i]; g_mgr_on[i] = g_mgr_on[j]; g_mgr_on[j] = on;
+                    g_mgr_page = j / 5;
+                    manager_save();
+                }
+            }
+        }
+        InvalidateRect(g_wnd, NULL, FALSE);
+        return;
+    }
     switch (id) {
     case B_ISO: choose(1); break;
     case B_FOLDER: choose(0); break;
@@ -1496,7 +1828,11 @@ static void click(int id) {
         break;
     }
     case B_LOGS: open_path("build\\redline.log", 1); break;
-    case B_MODS: { /* the game reads mods from beside its game folder, as hdd; made here so there is one to open */
+    case B_MODS:
+        if (!g_scan_busy) manager_load();
+        g_page = 5;
+        break;
+    case B_MGR_FOLDER: {
         char game[MAX_PATH], p[MAX_PATH * 2];
         game_dir(game);
         if (g_source[0]) snprintf(p, sizeof p, "%s\\..\\mods", game);
@@ -1536,7 +1872,7 @@ static const Hit *hit_of(int id) {
         if (g_hits[i].id == id) return &g_hits[i];
     return NULL;
 }
-static int navigable(int id) { return id < B_SET0 + 50; } /* not a setting's left arrow: left and right step it */
+static int navigable(int id) { return id < B_SET0 + 50 || id >= B_MGR_TOGGLE; }
 
 static void focus_default(void) { /* the page's main action, else its first item */
     static const int first[] = {B_PACK_GO, B_PLAY, B_BUILD, B_DONE};
@@ -1594,7 +1930,8 @@ static void pad_tab(void) { /* LB / RB, Tab: the other settings tab, the ring on
 }
 static void pad_back(void) { /* never Cancel: a build stops only on purpose */
     g_pad_mode = 1;
-    if (g_page) g_page = 0;
+    if (g_page == 6) g_page = 5;
+    else if (g_page) g_page = 0;
     else if (g_details && !g_busy) g_details = 0, place_log();
     InvalidateRect(g_wnd, NULL, FALSE);
 }
@@ -1736,6 +2073,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_STEP:
+    case WM_MODSCAN: manager_scan_done((DWORD)wp); return 0;
     case WM_UPDATE: InvalidateRect(h, NULL, FALSE); return 0;
     case WM_DONE: /* lParam 1: Make 4x textures, which stays on the Ready page either way */
         InterlockedExchange(&g_busy, 0);
