@@ -29,7 +29,7 @@ VSWHERE = os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft Visual Studio\Insta
 CFLAGS = ["/nologo", "/c", "/MP", "/O2", "/W3", "/wd4101", "/wd4102", "/wd4244", "/wd4146", "/wd4100",
           "/D_CRT_SECURE_NO_WARNINGS", "/Iruntime", "/Ithird_party/SDL3/include", "/Ithird_party/dlss/include",
           "/Ithird_party/fsr/api/include",  # the FSR SDK's own layout: its headers include each other by it
-          "/Ithird_party/fsr/upscalers/include"]
+          "/Ithird_party/fsr/upscalers/include", "/Ithird_party/zlib/zlib-1.3.1"]
 # the upscalers' vendor files (tools/fetch_sdks.py downloads them: not in the repository) and the DLLs the game needs
 SDK_DLLS = ["third_party/dlss/bin/nvngx_dlss.dll", "third_party/fsr/bin/amd_fidelityfx_loader_dx12.dll",
             "third_party/fsr/bin/amd_fidelityfx_upscaler_dx12.dll"]
@@ -37,7 +37,7 @@ SDK_DLLS = ["third_party/dlss/bin/nvngx_dlss.dll", "third_party/fsr/bin/amd_fide
 ZIG = os.path.join(ROOT, "build", "tools", "zig-0.14.1", "zig-x86_64-windows-0.14.1", "zig.exe")
 ZIG_FLAGS = ["-target", "x86_64-windows-gnu", "-O2", "-g", "-gcodeview", "-D_CRT_SECURE_NO_WARNINGS", "-Iruntime",
              "-Ithird_party/SDL3/include", "-Ithird_party/dlss/include", "-Ithird_party/fsr/api/include",
-             "-Ithird_party/fsr/upscalers/include", "-Wno-everything"]
+             "-Ithird_party/fsr/upscalers/include", "-Ithird_party/zlib/zlib-1.3.1", "-Wno-everything"]
 # what the runtime's #pragma comment(lib) names, which zig's linker does not read (onecore and synchronization by the
 # API sets that hold VirtualAlloc2, MapViewOfFile3 and WaitOnAddress)
 ZIG_LIBS = ["-ld3d11", "-ld3d12", "-ld3dcompiler_47", "-ldbghelp", "-ldxgi", "-ldxguid", "-lgdi32", "-lmfplat",
@@ -153,8 +153,8 @@ def copy_dlls():
 def runtime(env):
     """build/redline.exe (the runtime, no game code) and build/redline.lib, its exports for the game DLL."""
     sdks()
-    headers = glob.glob("runtime/*.h")
-    todo = stale(sorted(glob.glob("runtime/*.c")), "build/runtime", headers)
+    headers = glob.glob("runtime/*.h") + glob.glob("third_party/zlib/zlib-1.3.1/*.h")
+    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("third_party/zlib/zlib-1.3.1/*.c")), "build/runtime", headers)
     if todo:
         run(["cl", *CFLAGS, "/Zi", "/Fobuild\\runtime\\", "/Fdbuild\\runtime\\", *todo], env)
     cpp = sorted(glob.glob("runtime/*.cpp"))  # the parts the vendors' C++ headers need (dlss.cpp, fsr3.cpp)
@@ -222,8 +222,9 @@ def zig_runtime():
     sdks()
     for d in ("build/zig/runtime", "build/zig/stubs"):
         os.makedirs(d, exist_ok=True)
-    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("runtime/*.cpp")), "build/zig/runtime",
-                 glob.glob("runtime/*.h"), ".o")
+    todo = stale(sorted(glob.glob("runtime/*.c")) + sorted(glob.glob("runtime/*.cpp")) +
+                 sorted(glob.glob("third_party/zlib/zlib-1.3.1/*.c")), "build/zig/runtime",
+                 glob.glob("runtime/*.h") + glob.glob("third_party/zlib/zlib-1.3.1/*.h"), ".o")
     if todo:
         zig_compile(todo, "build/zig/runtime", [])
     for lib in NGX_DEFAULTLIBS:  # empty: what NGX takes from them is in msvc_shim.c
