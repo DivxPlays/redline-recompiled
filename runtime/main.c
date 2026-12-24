@@ -250,6 +250,9 @@ int cfg_get(const char *env, const char *key, int def) {
     const char *s = getenv(env);
     return s ? atoi(s) : cfg_saved(key, def);
 }
+void cfg_str(const char *key, char *out, int cap) {
+    GetPrivateProfileStringA("recomp", key, "", out, (DWORD)cap, ini_path());
+}
 
 int cfg_widescreen(void) {
     static int v = -1;
