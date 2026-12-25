@@ -561,7 +561,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     16:9, off centre and cut off at 32:9, a black box where the car had been. texture_target() now never matches a
     compressed or palettised format (I8, DXT1/3/5: no render target is one); render_draw's rt_read uses it too, so
     the picture is a 2D draw (the middle 16:9 at ultrawide). Checked at 32:9 and 16:9.
-  - **#22 "fails to download python"** (Mungr3ss, 2026-11-11, on 0.2.1; the #18 reporter, whose Visual Studio
+  - **#22 "fails to download python"** (2026-11-11, on 0.2.1; the #18 reporter, whose Visual Studio
     error 0.2.0 fixed): Build stops at the first tool, "The download failed (error 800C0008)" (INET_E_DOWNLOAD_FAILURE),
     while the same python.org file downloads in their Firefox. fetch_tools() uses URLDownloadToFile, which goes
     through Internet Explorer's settings (proxy, security zones, TLS options) and its download cache; Firefox uses
@@ -582,7 +582,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     "zig 0.14.1 (the C compiler), 5 of 82 MB" from the file's size every 0.5 s. Cancel during a slow download stops in
     1.1 s, curl's or Windows' (its partial download.zip deleted). The update check's answer is ~10 KB with TLS: 11 s at
     1 KB/s; at 150 B/s curl is stopped at 30 s, silently, the launcher responsive throughout (it needs ~350 B/s).
-  - **#23 "Unknown error"** (tfundeca, 2026-11-11, Portuguese Windows, 18 GB free on C:, which is enough): two logs.
+  - **#23 "Unknown error"** (2026-11-11): two logs.
     - C1002 on funcs_039.c in `C:\Games\RedlineRecompiled-0.1.0`, which they took for the new version. The log runs
       `py -3` and Visual Studio's cl, which only 0.1.0's launcher does (0.2.x runs build\tools' Python and
       `build.py --zig`), so 0.1.0's launcher and lift.py ran: the 0.2.2 zip didn't replace them (unzipped elsewhere,
@@ -595,7 +595,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
       its start to every seek. Tested on made-up images (an XISO; a full-disc one at 0x18300000, which the old code
       failed with the player's message; junk: "This .iso is not an Xbox disc image") and on the owner's XISO
       (identical to game\, Forza.xbe's SHA-1 right). Not tried on a real full-disc dump of Forza.
-  - **#24 "Square Shadow Under Car"** (markmepage-ui, 2026-11-12, on 0.2.2): night tracks (Tokyo, Pacific Shipyards;
+  - **#24 "Square Shadow Under Car"** (2026-11-12, on 0.2.2): night tracks (Tokyo, Pacific Shipyards;
     not Sunset Peninsula), texture pack on or off; the owner also saw the road's light wrong on Tokyo. Already in
     0.1.0's sweep. At night a race lights its road through a 640x480 light buffer (one of the three screen targets,
     drawn first each frame): cleared to 0x3F3F3F, the road pieces, the car's flattened silhouette multiplied in
@@ -645,7 +645,7 @@ Not for 0.1: Xbox Live (never), System Link, DES.
     saved broken stays so until the game draws that car again: repainting it does (Garage > Customize Paint: the
     Acura's slot 0 was drawn again, brown). Not checked: the player's own profile and situation (what put a bigger
     surface at that address first).
-  - **#28 "Various visual bugs"** (tfundeca, 2026-11-12, on 0.2.3; six screenshots), three things:
+  - **#28 "Various visual bugs"** (2026-11-12, on 0.2.3; six screenshots), three things:
     1) In a race, the HUD's car status box (tyres and damage, right of the lap times) shows a grey box with part of a
        car's side view where its drivetrain diagram belongs (engine, steering wheel, axles: what it shows here).
        Mechanism found, not the player's exact case: a target the game reads back (a car's icon, a paint job) hands
@@ -837,16 +837,16 @@ Not for 0.1: Xbox Live (never), System Link, DES.
   - **Mouse steering / camera** (#7, from Stilwater): if added, drive the game's own steering or camera update from
     the mouse's movement, not the stick (a stick's dead zone and acceleration make it feel like one). The camera:
     on the roadmap ("Mouse camera look", below).
-- From Reddit (r/decomps 1xp5sxc, 33K views, 26 comments; r/recomps 1xp61gv; read from the owner's PDFs
+- From Reddit (r/decomps 1xp5sxc, 33K views, 26 comments; r/recomps 1xp61gv; read
   2026-11-08, a few comments cut at page breaks):
-  - **The build tools** (moesengott_, Turbulent-Pomelo8480, MaleficentBasket): "The Visual Studio C++ build tools
+  - **The build tools**: "The Visual Studio C++ build tools
     were not found..." read as "the launcher fails to download some build tools; never had this with any other
     recomp"; "need to do as other recomps, that don't ask for Visual Studio desktop development C++, almost 7 GB
     download, Python etc." The simpler-requirements item above; until then the launcher's message should say it
     downloads nothing itself and what to install.
   - **Asked for a built copy** ("mine gave errors, can you upload it and send it to me"): never (nothing of the game
     ships); the C1002 fix and the simpler build are the answer.
-  - **Import saves from xRevive** (Ill_Excitement_8052, in Portuguese: wants their xRevive save, "a bit different"):
+  - **Import saves from xRevive** (wants their xRevive save, "a bit different"):
     xRevive is another, closed-source PC version of Forza Motorsport; its save format would have to be studied
     (a player's own save files only).
   - **Micro-stutter in races**: the owner replied he'd fix it in the next update; with the hitches above.

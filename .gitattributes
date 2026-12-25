@@ -1,5 +1,6 @@
-# Only for the README on GitHub: not in the release zip (tools/package.py, git archive)
+# Only for the GitHub page: not in the release zip (tools/package.py, git archive)
 docs/images/trailer.gif export-ignore
+docs/images/social-preview.png export-ignore
 # The parked Steam Deck test tools (NOTES.md): not for players; shell scripts keep the line endings Linux needs
 tools/deck export-ignore
 tools/deck/*.sh text eol=lf
