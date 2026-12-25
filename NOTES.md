@@ -143,7 +143,8 @@ histogram (`nv2a_report`).
 **Done for 0.4.0 (2026-12-24):** the README keeps 0.3.0's design, with four new sections and buttons. Its new pictures
 come from the game's own F9 (no version in the corner, so they don't age; achievement.jpg can't, F9 leaves the pop-up
 out) and, for the launcher, a scratch folder with an empty build; both views of the race are one frozen frame. The
-trailer is still 0.3.0's.
+trailer is on the release since the same day: hype-cuts again, cut to "Run" by Noah Giesler (CC BY 4.0, credited on its
+end card and in the release notes).
 **Done for 0.3.0 (2026-11-12):** the owner chose the README design (14 Big Numbers, 16 Image Buttons, with a FAQ)
 and the trailer style (hype-cuts) from a page of 8 + 7 + 8 options; docs/look.md records them.
 Works: boot, intro, title, profiles, main menu, Arcade and Free Run races (Maple Valley, Silverstone, Tsukuba),
@@ -1093,6 +1094,9 @@ A review of everything since 0.3.0 found 24 faults, all fixed; what is worth kno
   0.3.0 with its files kept. The bar stands at 83% while compiling, about 8 of those 13 min, as in 0.3.0: build.py prints no count.
   All three again after the lettering fix (2026-12-24, 12 min, into the showroom, without an upscaler); the players' compiler's
   build raced here with DLSS and FSR 3. Two test games at once with Blender running starve one of them: time them one by one.
+  **The released zip** (2026-12-24): all three passed, but with other programs busy here the build took 21 min. The first run
+  stopped at 83% after its 14 min and still said PASS: that verdict only means no error window. Give the build run
+  `-Wait 1620`, and count it only when sandbox_build.log has "Done: press Play" and the game's pictures are there.
 - Known and left: texhash.dll (texextract.py) and the function lists are judged by file times or by being there; a .c file
   taken out in a later release stays in a player's folder and is still compiled; the launcher at 1080p and 200% covers the
   lower third of Build.
@@ -1100,8 +1104,7 @@ A review of everything since 0.3.0 found 24 faults, all fixed; what is worth kno
 ### To do for 0.4 (chosen by the owner 2026-11-14: "the biggest update yet")
 Plan "Lights, camera, wheel", from 14 studies, each challenged, and a judge panel of three plans. Windows only (the
 Steam Deck is parked, below). Anything that can't be checked here ships labelled beta or experimental, off by default.
-Nothing goes to GitHub until the owner says 0.4.0 is ready (the #31 and #29 fixes wait for it too: no 0.3.1 unless
-the #31 reporter's card turns out to be an 11_0 one).
+**Released 2026-12-24 as v0.4.0-alpha**, on the owner's yes. What is still open below is for the next version.
 - **Photo Mode in replays, and a screenshot key everywhere, done 2026-12-23** (runtime/photo.c; `python tools/test_photo.py`
   checks the camera and the pictures without the game).
   - **The camera** is the game's own CCamFree, number 5 of its 18 (vtable 0x49A134, at manager+0x2BC: place +4, forward +0x10,
