@@ -107,6 +107,8 @@ static void poll_wheel(int front);
 static DWORD WINAPI sdl_thread(void *ready) {
     thread_name("input");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); /* the window belongs to another thread */
+    SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "1"); /* WGI exposes Xbox One impulse trigger rumble on Windows */
+    SDL_SetHint(SDL_HINT_XINPUT_ENABLED, "0"); /* disable XInput: no trigger rumble support */
     wheel_start();
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "[input] SDL_Init failed: %s; keyboard only\n", SDL_GetError());
