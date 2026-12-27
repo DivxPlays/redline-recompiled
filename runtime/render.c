@@ -2550,7 +2550,7 @@ void render_draw(const Draw *d) {
     float sw = s->ui_w ? 640 : color->w / (float)s->aa_x; /* the screen's width in the draw's (non-AA) pixels */
     k.ui[0] = ui_squeeze(d, color, rt_read, &all);
     float side = k.ui[0] != 1 ? hud_side(d, all, sw) : 0.5f;
-    k.ui[1] = side * sw; /* squeezed about the screen's middle, or the HUD's side */
+    k.ui[1] = side * sw;
     k.ui[2] = (float)all;
     k.ui[3] = s->aa_x < 2;
     if (all) k.surf[0] = sw; /* positions over the screen's viewport (below) */
@@ -2590,26 +2590,22 @@ void render_draw(const Draw *d) {
         motion_target(color);
         g_scene = color, g_scene_z = depth;
     }
-
     Hud *hud = hud_draw(s, color, mv, rt_read);
     if (g_k[KM(0x0358)] & 0x00010101) hud_only(color->addr, hud);
 
     /* geometry */
     UINT ioff = ring_put(&g_iring, D3D11_BIND_INDEX_BUFFER, d->indices, d->nindices * 4, 4);
-
-    /* pipeline */
     ID3D11RenderTargetView *rtvs[2] = {color->rtv, mv ? color->mv_rtv : NULL};
     ID3D11DeviceContext1_OMSetRenderTargets(g_ctx, mv && color->mv_rtv ? 2 : 1, rtvs, depth ? depth->dsv : NULL);
-    float xs = (float)color->hw / color->w; /* host pixels per guest pixel across */
-    /* a draw squeezed whole goes past its clip's viewport, which D3D would cut it to: it gets the screen's */
+    float xs = (float)color->hw / color->w;
     D3D11_VIEWPORT vp = {0, 0, all ? (float)color->hw : s->width * xs, (float)(s->height * RENDER_SCALE), 0, 1};
     ID3D11DeviceContext1_RSSetViewports(g_ctx, 1, &vp);
-    float cx = color->hw * side, sx0 = s->clip_x * s->aa_x * xs, sx1 = s->width * xs; /* a squeezed draw's clip is too */
+    float cx = color->hw * side, sx0 = s->clip_x * s->aa_x * xs, sx1 = s->width * xs;
     if (k.ui[0] != 1) sx0 = cx + (sx0 - cx) * k.ui[0], sx1 = cx + (sx1 - cx) * k.ui[0];
     D3D11_RECT sc = {(LONG)sx0, (LONG)(s->clip_y * s->aa_y * RENDER_SCALE), (LONG)sx1, (LONG)(s->height * RENDER_SCALE)};
     ID3D11DeviceContext1_RSSetScissorRects(g_ctx, 1, &sc);
     apply_states(mv, 0);
-    ID3D11DeviceContext1_IASetInputLayout(g_ctx, NULL); /* the vertex shader reads g_vring */
+    ID3D11DeviceContext1_IASetInputLayout(g_ctx, NULL);
     ID3D11DeviceContext1_VSSetShaderResources(g_ctx, 0, 1, &g_vring.srv);
     ID3D11DeviceContext1_IASetIndexBuffer(g_ctx, g_iring.buf, DXGI_FORMAT_R32_UINT, ioff);
     static const D3D11_PRIMITIVE_TOPOLOGY topo[3] = {D3D11_PRIMITIVE_TOPOLOGY_POINTLIST, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
