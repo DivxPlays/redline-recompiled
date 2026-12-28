@@ -104,6 +104,9 @@ static void set_fullscreen(HWND h, int on) {
 void render_fullscreen(int on) { PostMessageA(g_hwnd, WM_APP, on, 0); }
 float render_widen(void) { return g_widen; }
 
+#define CURSOR_TIMER_ID 1
+#define CURSOR_HIDE_MS 3000
+
 /* what the mouse is for: 0 its cursor, 1 nothing (a race, a replay or Photo Mode), 2 looking around (MOUSE LOOK in a
  * race). The box that says why the game stopped needs the cursor */
 static int mouse_use(void) { return g_teller ? 0 : forza_racing() ? 1 + look_on() : forza_replay() != 0; }
@@ -124,11 +127,31 @@ static void hold_mouse(HWND h, int front) {
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    static int cursor_hidden = 0;
+    static LPARAM cursor_last_pos = -1;
+    if (msg == WM_CREATE) SetTimer(h, CURSOR_TIMER_ID, CURSOR_HIDE_MS, NULL);
+    if (msg == WM_MOUSEMOVE && lp != cursor_last_pos) {
+        cursor_last_pos = lp;
+        if (cursor_hidden) {
+            cursor_hidden = 0;
+            SetCursor(LoadCursor(NULL, IDC_ARROW));
+        }
+        SetTimer(h, CURSOR_TIMER_ID, CURSOR_HIDE_MS, NULL);
+    }
+    if (msg == WM_TIMER && wp == CURSOR_TIMER_ID) {
+        KillTimer(h, CURSOR_TIMER_ID);
+        cursor_hidden = 1;
+        POINT pt;
+        if (GetCursorPos(&pt) && SendMessageA(h, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y)) == HTCLIENT)
+            SetCursor(NULL);
+        return 0;
+    }
     if (msg == WM_CLOSE) wheel_off(), photo_finish(), ExitProcess(0);
     if (msg == WM_APP) set_fullscreen(h, (int)wp);
     if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && GetForegroundWindow() == h) {
         /* over the picture: hold it; or let it go, should WM_APP + 1 have missed a race that was on for one frame */
         if (g_held != (mouse_use() == 2)) hold_mouse(h, 1);
+        if (cursor_hidden) { SetCursor(NULL); return TRUE; }
         if (mouse_use()) return SetCursor(NULL), TRUE;
     }
     if (msg == WM_INPUT) {
