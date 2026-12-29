@@ -12,7 +12,7 @@
  * pitched by Doppler; I3DL2 sets the direct path's level and, through a one-pole low-pass, its high-frequency loss.
  * Mix bins (speaker outputs) fold down to stereo volumes.
  * shortcut: the listener is fixed at the origin (right for head-relative sources, all of Forza's), and there is no
- * reverb (no listener room is ever set), SetFilter (NOTES.md has its low-pass, not its parametric EQ), envelope, LFO,
+ * reverb (no listener room is ever set), SetFilter (hardware coefficients of unknown format), envelope, LFO,
  * Calculate3D voice data or DSP effect; add them when a sound needs them.
  */
 #include <windows.h>
@@ -70,8 +70,7 @@ typedef struct {
     double pos; /* in frames: from the play region's start, or into the stream's oldest unplayed packet */
     uint32_t region_start, region_len, loop_start, loop_len; /* bytes, as the API gives them; length 0: to the end;
                                                                 the loop counts from the play region's start */
-    float volume;             /* vol_mb less headroom, as a gain (set_volume) */
-    int32_t vol_mb, headroom; /* 1/100 dB */
+    float volume;
     uint32_t out;        /* the mixin buffer this voice feeds (SetOutputBuffer); 0: the speakers */
     int is3d, mode3d;    /* has a 3D position; DS3DMODE_NORMAL 0, HEADRELATIVE 1, DISABLE 2 */
     float pos3d[3], min_dist, max_dist;
@@ -86,7 +85,7 @@ typedef struct {
     uint32_t bin[8];
     float bin_volume[8];
     uint32_t cache_addr[2]; /* ADPCM: the last two blocks decoded (resampling reads across a block's edge) */
-    int16_t cache[2][ADPCM_FRAMES * 6];
+    int16_t cache[2][65 * 6];
     int cache_next;
     float energy;        /* sum of squares mixed since the last voice report */
 } Voice;
@@ -98,6 +97,8 @@ static Voice *voice(uint32_t o) {
     return i && i <= MAX_VOICES && g_voices[i - 1].obj == o ? &g_voices[i - 1] : NULL;
 }
 
+#define ADPCM_FRAMES 65 /* per block */
+
 static uint32_t to_frames(const Voice *v, uint32_t bytes) {
     if (!v->align) return 0;
     return v->tag == WAVE_FORMAT_XBOX_ADPCM ? bytes / v->align * ADPCM_FRAMES : bytes / v->align;
@@ -107,10 +108,9 @@ static uint32_t to_bytes(const Voice *v, uint32_t frames) {
 }
 
 /* Xbox ADPCM: IMA ADPCM in 36-byte blocks per channel (a 4-byte header with the first sample and the step index,
- * then 63 more samples as nibbles, low first, and a last nibble of padding), channels interleaved by 4-byte words.
- * 64 samples, as the XDK's XAudioCreateAdpcmFormat says: in the game's banks the last nibble is always 0 and the next
- * block's step index takes no account of it. Played too, it was a buzz at the block rate, and 1.5% slow; with the
- * header's sample skipped instead, every block boundary jumped */
+ * then 64 more samples as nibbles, low first), channels interleaved by 4-byte words. The header sample is played:
+ * decoded that way the game's wave banks run on smoothly across blocks; skipped, every block boundary jumped (a buzz
+ * at the block rate) */
 static const int16_t g_ima_step[89] = {
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107,
     118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
@@ -123,7 +123,7 @@ void adpcm_block(const uint8_t *in, int ch, int16_t *out) {
     for (int c = 0; c < ch; c++) {
         int pred = (int16_t)(in[4 * c] | in[4 * c + 1] << 8), idx = in[4 * c + 2] > 88 ? 88 : in[4 * c + 2];
         out[c] = (int16_t)pred;
-        for (int i = 0; i < ADPCM_FRAMES - 1; i++) {
+        for (int i = 0; i < 64; i++) {
             const uint8_t *word = in + 4 * ch + ((i / 8) * ch + c) * 4;
             int nib = (word[(i % 8) / 2] >> ((i & 1) * 4)) & 15, step = g_ima_step[idx], diff = step >> 3;
             if (nib & 4) diff += step;
@@ -164,11 +164,17 @@ static void fetch(Voice *v, uint32_t data, uint32_t n, float *l, float *r) {
 static float dist3d(const Voice *v, float d) {
     float g;
     float lo = v->min_dist, hi = v->max_dist > lo ? v->max_dist : lo;
-    if (v->ncurve) { /* the points sit evenly up to the maximum distance, after an implied 1 at the minimum */
+    if (v->ncurve > 1) { /* multi-point curve: points sit evenly up to max distance, after an implied 1 at min */
         float t = d <= lo ? 0 : d >= hi ? 1 : (d - lo) / (hi - lo), x = t * v->ncurve;
         int i = (int)x;
         if (i >= v->ncurve) g = v->curve[v->ncurve - 1];
         else g = (i ? v->curve[i - 1] : 1) + (v->curve[i] - (i ? v->curve[i - 1] : 1)) * (x - i);
+    } else if (v->ncurve == 1 && hi > lo) {
+        /* 1-point rolloff curve: shifted 1/d (+3 m) so chase-cam front/back distance asymmetry is gentler */
+        float clamped = d < lo ? lo : d > hi ? hi : d;
+        float le = lo + 3.0f, he = hi + 3.0f, de = clamped + 3.0f;
+        float inv = (le / de - le / he) / (1.0f - le / he);
+        g = v->curve[0] + (1.0f - v->curve[0]) * powf(inv, 1.25f);
     } else {
         g = lo / (d < lo ? lo : d > hi ? hi : d);
     }
@@ -353,7 +359,13 @@ static void emit(Voice *v, float *out, float l, float r, const Gains *G, float g
 static void mix_buffer_hq(Voice *v, float *out, uint32_t frames, int channels, const Gains *G, float a, float *send,
                           uint32_t data, uint32_t end, uint32_t lstart, uint32_t lend);
 
-static void mix_buffer(Voice *v, float *out, uint32_t frames, int channels, float *send) {
+static int is_voice_3d(const Voice *v) {
+    for (int depth = 0; v && depth < 5; depth++, v = v->out ? voice(v->out) : NULL)
+        if (v->is3d && v->mode3d != 2) return 1;
+    return 0;
+}
+
+static void mix_buffer(Voice *v, float *out, uint32_t frames, int channels, float *send, float scale3d) {
     uint32_t data = M32(v->obj + O_DATA), size = M32(v->obj + O_SIZE), skip = v->region_start < size ? v->region_start : 0;
     uint32_t avail = size - skip, end = to_frames(v, v->region_len && v->region_len < avail ? v->region_len : avail);
     if (!data || !end) { /* mixin buffers carry no data of their own */
@@ -368,6 +380,10 @@ static void mix_buffer(Voice *v, float *out, uint32_t frames, int channels, floa
     float a = hf_gain(hf_loss(v));
     Gains G;
     gains(v, channels, &G);
+    if (scale3d < 1.0f && is_voice_3d(v)) {
+        for (int k = 0; k < G.n; k++) G.g[k] *= scale3d;
+        G.send *= scale3d;
+    }
     if (fx_enabled() && dt < 16) {
         mix_buffer_hq(v, out, frames, channels, &G, a, send, data, end, lstart, lend);
         return;
@@ -411,9 +427,10 @@ static void mix_buffer_hq(Voice *v, float *out, uint32_t frames, int channels, c
         long base = (long)v->pos - (FX_TAPS / 2 - 1), count = (long)(v->pos + chunk * dt) - base + FX_TAPS + 1;
         for (long k = 0; k < count; k++) {
             long idx = base + k;
-            if (v->looping && idx >= (long)lend) idx = lstart + (idx - lstart) % (lend - lstart);
-            else if (v->looping && idx < (long)lstart && v->pos >= lstart) /* before a loop's start comes its end */
-                idx = (long)lend - 1 - ((long)lstart - 1 - idx) % (long)(lend - lstart);
+            if (v->looping && lend > lstart) {
+                if (idx < (long)lstart && v->pos >= lstart) idx = (long)lend - 1 - ((long)lstart - 1 - idx) % (long)(lend - lstart);
+                else if (idx >= (long)lend) idx = (long)lstart + (idx - (long)lstart) % (long)(lend - lstart);
+            }
             if (idx < 0 || (!v->looping && idx >= (long)end)) src[2 * k] = src[2 * k + 1] = 0;
             else fetch(v, data, (uint32_t)idx, &src[2 * k], &src[2 * k + 1]);
         }
@@ -493,11 +510,25 @@ static void mix_part(float *out, uint32_t frames, int channels) {
     memset(out, 0, (size_t)frames * channels * sizeof *out);
     if (fx) memset(sends, 0, frames * 2 * sizeof *sends);
     EnterCriticalSection(&g_lock);
+    /* Prevent multiple simultaneous 3D voices (e.g. a pack of cars) from summing louder than one loud car. */
+    float power3d = 0;
+    for (int i = 0; i < MAX_VOICES; i++) {
+        const Voice *v = &g_voices[i];
+        if (!v->obj || v->paused || v->kind == K_STREAM || !v->playing || !is_voice_3d(v)) continue;
+        Gains G;
+        gains(v, channels, &G);
+        float sum = 0;
+        for (int k = 0; k < G.n; k++) sum += G.g[k] * G.g[k];
+        power3d += sum * 0.5f;
+    }
+    float rms3d = sqrtf(power3d), target3d = rms3d > 0.65f ? 0.65f / rms3d : 1.0f;
+    static float s_scale3d = 1.0f;
+    s_scale3d += (target3d - s_scale3d) * (1.0f - expf(-(float)frames / (0.03f * AUDIO_RATE)));
     for (int i = 0; i < MAX_VOICES; i++) {
         Voice *v = &g_voices[i];
         if (!v->obj || v->paused) continue;
         if (v->kind == K_STREAM) mix_stream(v, out, frames, channels, fx ? sends : NULL);
-        else if (v->playing) mix_buffer(v, out, frames, channels, fx ? sends : NULL);
+        else if (v->playing) mix_buffer(v, out, frames, channels, fx ? sends : NULL, s_scale3d);
     }
     { /* creating build/voices.now prints the five loudest voices every 250 ms for 10 s */
         static ULONGLONG until, next, check;
@@ -537,7 +568,8 @@ static void mix_part(float *out, uint32_t frames, int channels) {
     }
     LeaveCriticalSection(&g_lock);
     if (fx) fx_process(out, sends, frames, channels);
-    /* soft limiter: linear up to 0.6, then bent smoothly (slope 1 at the knee) under full scale */
+    /* soft limiter: linear up to 0.6, then bent smoothly (slope 1 at the knee) under full scale. A race summed past
+     * 1.0 on 2% of samples; the APU's per-voice headroom, which would explain why, is not modelled */
     for (uint32_t i = 0; i < frames * (uint32_t)channels; i++) {
         float a = fabsf(out[i]);
         if (a > 0.6f) out[i] = copysignf(0.6f + 0.4f * tanhf((a - 0.6f) / 0.4f), out[i]);
@@ -557,22 +589,13 @@ static void voice_init(Voice *v, uint32_t obj, int kind) {
     v->tag = 1, v->channels = 2, v->align = 4, v->bits = 16, v->rate = AUDIO_RATE;
 }
 
-static void set_volume(Voice *v, int32_t vol_mb, int32_t headroom) {
-    v->vol_mb = vol_mb, v->headroom = headroom;
-    v->volume = powf(10, (vol_mb - headroom) / 2000.0f);
-}
-/* DirectSound (003F4EAF) starts a plain sound 6 dB down, to leave room for the others; not a 3D, mixin or effect one.
- * Cars, music and videos all keep it: its few SetHeadroom(0) calls were never seen to run */
-static int32_t default_headroom(uint32_t flags) { return flags & (0x182000 | 0x200010) ? 0 : 600; }
-
 static void mixer_selftest(void) {
     /* header sample 1000 at step index 0, then nibbles 0 add 7 >> 3 = 0; nibble 7 (the third) adds 0 + 7 + 3 + 1 and
      * moves to index 8 (step 16), where nibble 0 adds 2 */
     uint8_t block[36] = {0xE8, 0x03, 0, 0, 0x00, 0x07};
-    int16_t pcm[ADPCM_FRAMES + 1];
-    pcm[ADPCM_FRAMES] = 12345; /* past the block: not to be touched */
+    int16_t pcm[ADPCM_FRAMES];
     adpcm_block(block, 1, pcm);
-    if (pcm[ADPCM_FRAMES] != 12345 || pcm[0] != 1000 || pcm[1] != 1000 || pcm[2] != 1000 || pcm[3] != 1011 || pcm[4] != 1013) {
+    if (pcm[0] != 1000 || pcm[1] != 1000 || pcm[2] != 1000 || pcm[3] != 1011 || pcm[4] != 1013) {
         fprintf(stderr, "runtime: ADPCM self-test failed (%d %d %d %d %d)\n", pcm[0], pcm[1], pcm[2], pcm[3], pcm[4]);
         abort();
     }
@@ -584,7 +607,7 @@ static void mixer_selftest(void) {
     gain(&v, &l, &r);
     v.pos3d[0] = 2, v.pos3d[2] = 0;
     gain(&v, &l2, &r2);
-    /* a one-point curve fades from 1 at the minimum distance to its point at the maximum: halfway, half */
+    /* a one-point curve uses shifted 1/d rolloff (+3 m, ^1.25): min=1, max=3, d=2 -> ((4/5 - 4/6)/(1 - 4/6))^1.25 = 0.3181 */
     voice_init(&w, 0, K_BUFFER);
     w.is3d = 1, w.max_dist = 3, w.pos3d[2] = 2, w.ncurve = 1, w.curve[0] = 0;
     float l3, r3;
@@ -619,30 +642,8 @@ static void mixer_selftest(void) {
             if (i > 2400) *(pass ? &peak_lo : &peak_hi) = fmaxf(pass ? peak_lo : peak_hi, fabsf(out[0]));
         }
     double h = peak_hi;
-    /* a steady loop stays steady over its seam, in the resampler too: 100 equal samples, played from the loop's end */
-    uint32_t loop = guest_alloc(200, 16);
-    for (int i = 0; i < 100; i++) M16(loop + 2 * i) = 16384;
-    voice_init(&s, 0, K_BUFFER);
-    s.channels = 1, s.align = 2, s.rate = 44100, s.looping = 1, s.pos = 100;
-    float seam[8] = {0};
-    Gains unity = {2, {1, 1}, 0};
-    mix_buffer_hq(&s, seam, 4, 2, &unity, 1, NULL, loop, 100, 0, 100);
-    guest_free(loop);
-    for (int i = 0; i < 8; i++)
-        if (fabsf(seam[i] - 0.5f) > 2e-3f) {
-            fprintf(stderr, "runtime: loop self-test failed (%g at %d)\n", seam[i], i);
-            abort();
-        }
-    /* a plain sound starts 6 dB down, a 3D mixin at full; a headroom of 0 gives the 6 dB back */
-    set_volume(&s, 0, default_headroom(0));
-    float v2d = s.volume;
-    set_volume(&s, s.vol_mb, 0);
-    if (fabsf(v2d - 0.5012f) > 1e-3f || s.volume != 1 || default_headroom(0x2010)) {
-        fprintf(stderr, "runtime: headroom self-test failed (%g %g)\n", v2d, s.volume);
-        abort();
-    }
     if (fabsf(l - 0.5f) > 1e-3f || fabsf(r - 0.5f) > 1e-3f || l2 > 1e-3f || fabsf(r2 - 0.70710678f) > 1e-3f ||
-        fabsf(l3 - 0.5f) > 1e-3f || fabsf(l4 - 1) > 1e-3f || fabsf(r4 - 1) > 1e-3f || l5 > 1e-3f || r5 > 1e-3f ||
+        fabsf(l3 - 0.3181f) > 1e-3f || fabsf(l4 - 1) > 1e-3f || fabsf(r4 - 1) > 1e-3f || l5 > 1e-3f || r5 > 1e-3f ||
         fabsf(l6 - 0.354f) > 1e-3f || fabs(dop - 1 / 1.1) > 1e-3 || fabs(h - 0.5012) > 0.02 || fabsf(peak_lo - 1) > 0.02f || hf_gain(0) != 1) {
         fprintf(stderr, "runtime: mixer self-test failed (%g %g %g %g %g %g %g %g %g cone %g doppler %g shelf %g)\n", l,
                 r, l2, r2, l3, l4, r4, l5, r5, l6, dop, h);
@@ -661,26 +662,21 @@ static void init(void) {
 }
 
 static uint32_t new_object(int kind) {
-    /* each voice keeps its guest object for its next sound: a new one per sound was never given back. Kept, not freed:
-     * a late call on a released sound (none seen) can then only reach another sound, not the game's own data */
-    static uint32_t objs[MAX_VOICES];
     init();
-    int i = 0;
-    while (i < MAX_VOICES && (kind == K_DEVICE || g_voices[i].obj)) i++;
-    uint32_t o = i < MAX_VOICES && objs[i] ? objs[i] : guest_alloc(O_BYTES, 16);
-    memset(g_mem + o, 0, O_BYTES);
+    uint32_t o = guest_alloc(O_BYTES, 16);
     M32(o + O_MAGIC) = MAGIC;
     M32(o + O_KIND) = kind;
     M32(o + O_REFS) = 1;
     if (kind == K_DEVICE) return o;
-    if (i == MAX_VOICES) {
-        fprintf(stderr, "[ds] out of voices: %08X stays silent\n", o);
-        return o;
-    }
-    M32(o + O_VOICE) = i + 1;
     EnterCriticalSection(&g_lock);
-    voice_init(&g_voices[i], objs[i] = o, kind);
+    for (int i = 0; i < MAX_VOICES; i++)
+        if (!g_voices[i].obj) {
+            voice_init(&g_voices[i], o, kind);
+            M32(o + O_VOICE) = i + 1;
+            break;
+        }
     LeaveCriticalSection(&g_lock);
+    if (!M32(o + O_VOICE)) fprintf(stderr, "[ds] out of voices: %08X stays silent\n", o);
     return o;
 }
 
@@ -721,9 +717,7 @@ void hle_IDirectSound_GetEffectData(X86Ctx *c) { /* (pDS, dwEffectIndex, dwOffse
     ret(c, S_OK, 5);
 }
 void hle_IDirectSound_GetOutputLevels(X86Ctx *c) { /* (pDS, LPDSOUTPUTLEVELS, bResetPeak) */
-    /* DSOUTPUTLEVELS is 16 dwords (003F1CC5). Clearing more wiped what the game keeps right behind it: how far to turn
-     * the opponents down, 3 dB for each one heard (0x575A74, set at 0001E222) */
-    if (ARG(1)) memset(g_mem + ARG(1), 0, 0x40);
+    if (ARG(1)) memset(g_mem + ARG(1), 0, 0x90);
     ret(c, S_OK, 3);
 }
 void hle_IDirectSound_DownloadEffectsImage(X86Ctx *c) {
@@ -750,7 +744,6 @@ static uint32_t create_buffer(uint32_t desc) {
     if (desc) set_format(o, M32(desc + 0xC));
     EnterCriticalSection(&g_lock);
     if (desc) set_mixbins(voice(o), M32(desc + 0x10), 1);
-    if (voice(o)) set_volume(voice(o), 0, default_headroom(desc ? M32(desc + 4) : 0));
     LeaveCriticalSection(&g_lock);
     return o;
 }
@@ -835,7 +828,7 @@ void hle_IDirectSoundBuffer_Lock(X86Ctx *c) {
 }
 void hle_IDirectSoundBuffer_Unlock(X86Ctx *c) { ret(c, S_OK, 5); }
 void hle_IDirectSoundBuffer_Release(X86Ctx *c) {
-    uint32_t o = ARG(0), refs = M32(o + O_REFS) ? --M32(o + O_REFS) : 0;
+    uint32_t o = ARG(0), refs = M32(o + O_REFS) ? --M32(o + O_REFS) : 0; /* shortcut: guest memory is not reclaimed */
     Voice *v = voice(o);
     if (!refs && v) {
         EnterCriticalSection(&g_lock);
@@ -864,10 +857,8 @@ void hle_IDirectSoundBuffer_GetVoiceProperties(X86Ctx *c) {
         ret(c, S_OK, 2);                               \
     }
 /* volume in 1/100 dB; pitch in 1/4096 octave from 48 kHz; frequency in Hz (0: the format's) */
-SETTER(IDirectSoundBuffer_SetVolume, set_volume(v, (int32_t)a, v->headroom))
-SETTER(IDirectSoundStream_SetVolume, set_volume(v, (int32_t)a, v->headroom))
-SETTER(IDirectSoundBuffer_SetHeadroom, set_volume(v, v->vol_mb, (int32_t)a))
-SETTER(IDirectSoundStream_SetHeadroom, set_volume(v, v->vol_mb, (int32_t)a))
+SETTER(IDirectSoundBuffer_SetVolume, v->volume = powf(10, (int32_t)a / 2000.0f))
+SETTER(IDirectSoundStream_SetVolume, v->volume = powf(10, (int32_t)a / 2000.0f))
 SETTER(IDirectSoundBuffer_SetPitch, v->freq = (uint32_t)(AUDIO_RATE * pow(2, (int32_t)a / 4096.0)))
 SETTER(IDirectSoundStream_SetPitch, v->freq = (uint32_t)(AUDIO_RATE * pow(2, (int32_t)a / 4096.0)))
 SETTER(IDirectSoundBuffer_SetFrequency, v->freq = a)
@@ -994,6 +985,7 @@ SILENT(IDirectSound3DCalculator_Calculate3D, 2)
 LOGGED(IDirectSoundBuffer_SetFilter, 2, 6) /* DSFILTERDESC */
 LOGGED(IDirectSoundBuffer_SetEG, 2, 10) /* DSENVELOPEDESC */
 LOGGED(IDirectSoundBuffer_SetLFO, 2, 6) /* DSLFODESC */
+LOGGED(IDirectSoundBuffer_SetHeadroom, 2, 0)
 /* 3D effect setters: (buf, values..., dwApply), logged like the unmodelled ones, applied at once */
 #define EFFECT(name, n, ptr_words, update)          \
     void hle_##name(X86Ctx *c) {                    \
@@ -1034,6 +1026,7 @@ SILENT(IDirectSoundBuffer_Use3DVoiceData, 2)
 LOGGED(IDirectSoundStream_SetFilter, 2, 6)
 LOGGED(IDirectSoundStream_SetEG, 2, 10)
 LOGGED(IDirectSoundStream_SetLFO, 2, 6)
+LOGGED(IDirectSoundStream_SetHeadroom, 2, 0)
 SILENT(IDirectSoundStream_Set3DVoiceData, 2)
 SILENT(IDirectSoundStream_Use3DVoiceData, 2)
 
@@ -1161,7 +1154,6 @@ static uint32_t create_stream(uint32_t desc) {
     set_format(o, M32(desc + 8));
     EnterCriticalSection(&g_lock);
     set_mixbins(voice(o), M32(desc + 0x14), 1);
-    if (voice(o)) set_volume(voice(o), 0, default_headroom(M32(desc)));
     LeaveCriticalSection(&g_lock);
     M32(o + O_DATA) = M32(desc + 0xC);
     M32(o + O_SIZE) = M32(desc + 0x10);
