@@ -24,7 +24,7 @@ IDirectSound_GetEffectData
 IDirectSound_GetOutputLevels
 IDirectSound_DownloadEffectsImage
 XAudioSetEffectData
-0x3F1872 DirectSoundUseFullHRTF
+0x3F12F2 DirectSoundUseFullHRTF
 IDirectSound_CreateSoundBuffer
 DirectSoundCreateBuffer
 IDirectSoundBuffer_Play
@@ -94,17 +94,17 @@ D3DDevice_UpdateOverlay
 XInitDevices
 XGetDevices
 XGetDeviceChanges
-0x47EB26 XInputOpen
+0x47E5A6 XInputOpen
 XInputClose
 XInputGetCapabilities
 XInputGetState
 XInputSetState
 
 # XAPI fibers: on host fibers, since a lifted SwitchToFiber cannot move the host stack (runtime/hle_fiber.c)
-0x268EB3 CreateFiber
-0x268F52 SwitchToFiber
-0x268F91 ConvertThreadToFiber
-0x268F3F DeleteFiber
+0x268A91 CreateFiber
+0x268B30 SwitchToFiber
+0x268B6F ConvertThreadToFiber
+0x268B1D DeleteFiber
 # Forza: enhancements (runtime/hle_forza.c)
 0x1D96C0 ForzaDisplayModeSupported
 0x340C0 ForzaStringLookup
@@ -129,5 +129,6 @@ Lock2DSurface
 0x77450 ForzaAudioSave
 0x774A0 ForzaAudioLoad
 # Bink: cutscene upscaling (runtime/hle_bink.c)
-0x3ACF90 BinkCopyToBuffer
-0x3A99B0 BinkWrapperOpen
+0x3ACA10 BinkCopyToBuffer
+0x3A9430 BinkWrapperOpen
+0x3C24D2 CMiniport_CreateCtxDmaObject

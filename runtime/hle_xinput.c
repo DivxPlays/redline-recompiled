@@ -26,7 +26,7 @@ static void ret(X86Ctx *c, uint32_t value, int n) {
     c->esp += 4 + 4 * n;
 }
 
-#define DEVICE_TYPE_GAMEPAD 0x47D53Cu /* &XDEVICE_TYPE_GAMEPAD in this XBE: the only type XInputOpen gets */
+#define DEVICE_TYPE_GAMEPAD 0x47CFBCu /* World XBE's relocated &XDEVICE_TYPE_GAMEPAD (USA: 0x47D53C) */
 #define HANDLE_BASE 0xC0DE0000u        /* XInputOpen handle = HANDLE_BASE | port */
 #define ERROR_DEVICE_NOT_CONNECTED_ 1167
 
@@ -48,6 +48,7 @@ static struct {
     SDL_JoystickID id;
     Pad state;
     uint16_t rumble[2]; /* left (low frequency), right motor, as the guest last set them */
+    uint16_t trig_rumble[2]; /* slip intensity: brake and acceleration channels */
 } g_slot[4];
 static volatile LONG g_last_device = DEV_KEYBOARD;
 static volatile ULONGLONG g_pad_used; /* GetTickCount64 of the last press or stick push on a pad */
@@ -115,7 +116,9 @@ static DWORD WINAPI sdl_thread(void *ready) {
     }
     SetEvent(ready);
     uint16_t sent[4][2] = {0};
+    uint16_t trig_sent[4][2] = {0};
     ULONGLONG resend[4] = {0};
+    ULONGLONG trig_resend[4] = {0};
     for (;;) {
         SDL_Event e;
         for (int wait = 4; SDL_WaitEventTimeout(&e, wait); wait = 0) {
@@ -174,6 +177,22 @@ static DWORD WINAPI sdl_thread(void *ready) {
             if (r[0] != sent[i][0] || r[1] != sent[i][1] || ((r[0] || r[1]) && now >= resend[i])) {
                 SDL_RumbleGamepad(g_slot[i].pad, r[0], r[1], 1000);
                 sent[i][0] = r[0], sent[i][1] = r[1], resend[i] = now + 500;
+            }
+            /* Pedals select the kind of slip; they do not set rumble strength. */
+            if (g_rumble < 0) g_rumble = cfg_get("RUMBLE", "rumble", 100);
+            if (g_trigger_enabled < 0) g_trigger_enabled = cfg_get("TRIGGERRUMBLE", "triggerrumble", 1) != 0;
+            if (g_trigger_strength < 0) g_trigger_strength = cfg_get("TRIGGERSTRENGTH", "triggerstrength", 75);
+            uint32_t lt = g_slot[i].state.analog[AN_LT], rt = g_slot[i].state.analog[AN_RT];
+            uint32_t left_value = (uint32_t)g_slot[i].trig_rumble[0] * (uint32_t)g_rumble * (uint32_t)g_trigger_strength / 10000u;
+            uint32_t right_value = (uint32_t)g_slot[i].trig_rumble[1] * (uint32_t)g_rumble * (uint32_t)g_trigger_strength / 10000u;
+            uint16_t left = g_trigger_enabled && lt >= 8 ? (uint16_t)(left_value > 65535u ? 65535u : left_value) : 0;
+            uint16_t right = g_trigger_enabled && rt >= 8 ? (uint16_t)(right_value > 65535u ? 65535u : right_value) : 0;
+            if (left != trig_sent[i][0] || right != trig_sent[i][1] || ((left || right) && now >= trig_resend[i])) {
+                bool ok = SDL_RumbleGamepadTriggers(g_slot[i].pad, left, right, 1000);
+                if (getenv("TRIGGERTRACE"))
+                    fprintf(stderr, "[trigger] port %d pedals brake=%u accel=%u send left=%u right=%u result=%d error=%s\n",
+                            i, lt, rt, left, right, ok, ok ? "" : SDL_GetError());
+                trig_sent[i][0] = left, trig_sent[i][1] = right, trig_resend[i] = now + 500;
             }
         }
         ReleaseSRWLockExclusive(&g_lock);
@@ -246,11 +265,12 @@ static const Binding g_bind[] = {
 #define NBIND (int)(sizeof g_bind / sizeof g_bind[0])
 
 /* The driving keys press what the game's controller layout (Options > Controller Options) has for their action, so
- * E-BRAKE, GEAR UP and the rest do that in every layout; g_bind's are the Default Layout's. The game keeps a record
- * per controller at 0x51C0D4 + 12 * n {?, layout, vibration}; the keyboard is controller 1. Its 7 layouts, as their
+ * E-BRAKE, GEAR UP and the rest do that in every layout; g_bind's are the Default Layout's. The World game keeps a
+ * record per controller at 0x51BB34 + 12 * n {?, layout, vibration} (USA: 0x51C0D4); the keyboard is controller 1.
+ * Its 7 layouts, as their
  * diagrams show them: Default, Shift on Triggers, Accel on Thumbstick, Shift on Thumbstick, Shift on A/B Buttons,
  * MadCatz Wheel, Speedster Wheel. */
-#define LAYOUT 0x51C0D8u
+#define LAYOUT 0x51BB38u /* World: USA 0x51C0D8; per-controller layout field */
 static const uint8_t g_layout_bind[] = {0, 1, 4, 5, 6, 8, 9}; /* accelerate, brake, e-brake, gear up, gear down,
                                                                  * look left, look right */
 static const uint8_t g_layout[7][7] = {
@@ -881,6 +901,7 @@ void hle_XInitDevices(X86Ctx *c) {
 
 /* XGetDevices(DeviceType): bitmask of ports with that device */
 void hle_XGetDevices(X86Ctx *c) {
+    if (ktrace_input()) fprintf(stderr, "[xinput] XGetDevices type=%08X expected=%08X\n", ARG(0), DEVICE_TYPE_GAMEPAD);
     uint32_t mask = ARG(0) == DEVICE_TYPE_GAMEPAD ? (g_reported = connected_ports()) : 0;
     ret(c, mask, 1);
 }
@@ -901,7 +922,7 @@ void hle_XGetDeviceChanges(X86Ctx *c) {
 void hle_XInputOpen(X86Ctx *c) {
     uint32_t port = ARG(1);
     int ok = ARG(0) == DEVICE_TYPE_GAMEPAD && port < 4 && (connected_ports() >> port & 1);
-    if (ktrace() || ktrace_input()) fprintf(stderr, "[xinput] XInputOpen port %u -> %s\n", port, ok ? "ok" : "none");
+    if (ktrace() || ktrace_input()) fprintf(stderr, "[xinput] XInputOpen type=%08X port %u -> %s\n", ARG(0), port, ok ? "ok" : "none");
     ret(c, ok ? HANDLE_BASE | port : 0, 4);
 }
 
@@ -949,8 +970,35 @@ void hle_XInputGetState(X86Ctx *c) {
     ret(c, ERROR_SUCCESS, 2);
 }
 
-static int g_rumble = -1; /* RUMBLE STRENGTH: percent of the game's motor speeds */
 void input_set_rumble(int percent) { g_rumble = percent; }
+
+void input_set_trigger_rumble(int port, uint16_t brake_slip, uint16_t accel_slip) {
+    if (port < 0 || port >= 4) return;
+    AcquireSRWLockExclusive(&g_lock);
+    g_slot[port].trig_rumble[0] = brake_slip;
+    g_slot[port].trig_rumble[1] = accel_slip;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+static uint8_t racing_action_value(const Pad *p, int in) {
+    switch (in) {
+    case IN_LT: return p->analog[AN_LT];
+    case IN_RT: return p->analog[AN_RT];
+    case IN_A: return p->analog[AN_A];
+    case IN_B: return p->analog[AN_B];
+    case IN_X: return p->analog[AN_X];
+    case IN_Y: return p->analog[AN_Y];
+    case IN_BLACK: return p->analog[AN_BLACK];
+    case IN_WHITE: return p->analog[AN_WHITE];
+    default: return 0;
+    }
+}
+
+void input_racing_actions(uint8_t *brake, uint8_t *accel, uint8_t *ebrake) {
+    const Pad *p = &g_last[0]; /* state after controller layout, custom bindings and keyboard */
+    if (brake) *brake = racing_action_value(p, driving_in(0, 1));
+    if (accel) *accel = racing_action_value(p, driving_in(0, 0));
+    if (ebrake) *ebrake = racing_action_value(p, driving_in(0, 4));
+}
 
 /* XInputSetState(hDevice, pFeedback): XINPUT_FEEDBACK_HEADER (dwStatus, hEvent, 58 reserved) then Rumble.
  * Handed to the SDL thread and completed at once; ERROR_IO_PENDING is what a queued request returns. */

@@ -656,6 +656,11 @@ int main(int argc, char **argv) {
     }
 
     load_xbe(xbe);
+    if (g_xbe.entry != FORZA_XBE_ENTRY) {
+        fprintf(stderr, "%s was built for Forza Motorsport (%s), but this XBE has entry point %08X; rebuild from the launcher\n",
+                xbe, FORZA_PROFILE_NAME, g_xbe.entry);
+        fatal_exit(1);
+    }
     forza_init();
     achieve_init();
     kernel_init();

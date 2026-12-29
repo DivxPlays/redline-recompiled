@@ -743,6 +743,7 @@ static int disc_check(const char *dir, char *detail, size_t dn, char *head, size
     unsigned version, want = 70; /* Forza Motorsport (USA) (Rev 1)'s Forza.xbe */
     detail[0] = 0;
     snprintf(xbe, sizeof xbe, "%s\\Forza.xbe", dir);
+    if (!exists(xbe)) snprintf(xbe, sizeof xbe, "%s\\default.xbe", dir);
     if (sha1_file(xbe, hex) && !strcmp(hex, XBE_SHA1)) {
         snprintf(head, hn, "\xE2\x9C\x93 the right disc");
         return 1;
@@ -849,7 +850,13 @@ static int unpacked(void) {
     char game[MAX_PATH], xbe[MAX_PATH], hex[41];
     game_dir(game);
     snprintf(xbe, sizeof xbe, "%s\\Forza.xbe", game);
+    if (!exists(xbe)) snprintf(xbe, sizeof xbe, "%s\\default.xbe", game);
     return sha1_file(xbe, hex) && !strcmp(hex, XBE_SHA1);
+}
+
+static void game_xbe_path(const char *game, char *xbe, size_t n) {
+    snprintf(xbe, n, "%s\\Forza.xbe", game);
+    if (!exists(xbe)) snprintf(xbe, n, "%s\\default.xbe", game);
 }
 
 /* on choosing (and at the start): whether it is the right disc, at once, under the chosen path */
@@ -932,7 +939,7 @@ static DWORD WINAPI build_thread(void *arg) {
     char game[MAX_PATH], xbe[MAX_PATH], cmd[2048];
     int ok = 0;
     game_dir(game);
-    snprintf(xbe, sizeof xbe, "%s\\Forza.xbe", game);
+    game_xbe_path(game, xbe, sizeof xbe);
     step(0);
     /* the disc first: a wrong one stops in seconds, before the tools' 95 MB and the disc's 3.6 GB (an ISO unpacked
      * before is checked in game\, as the image may be gone) */
@@ -1076,7 +1083,7 @@ static void report_stopped(void) {
 /* a dropped or chosen ISO or folder; returns 0 (and says why) when it is neither */
 static int set_source(const char *path) {
     char xbe[MAX_PATH];
-    snprintf(xbe, sizeof xbe, "%s\\Forza.xbe", path);
+    game_xbe_path(path, xbe, sizeof xbe);
     if (!is_iso(path) && !exists(xbe)) {
         MessageBoxA(g_wnd, "That is neither a disc image (.iso) nor a folder holding the game's Forza.xbe.", RECOMP_NAME,
                     MB_ICONWARNING);

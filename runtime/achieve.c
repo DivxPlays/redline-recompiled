@@ -2,9 +2,9 @@
  * pop-up (render.c achieve_toast) and listed by the main menu's ACHIEVEMENTS (hle_forza.c). Kept per game profile
  * in hdd\achievements\<profile name>.txt (under a test script, build\achievements_test\, so a script's AI races
  * never earn the player's). What they read (found 2026-11-05, ULTRAWIDE off, by memory dumps against the screen):
- *   the current profile: [0x5902C4] (a counted pointer, CPlayerProfile vtable 0x49235C): +0x250 name (UTF-16),
+ *   the current profile: [World 0x58FCE4] (a counted pointer, CPlayerProfile vtable 0x491E0C; USA: 0x5902C4 / 0x49235C): +0x250 name (UTF-16),
  *     +0x358 cars owned, +0x3D4 credits, +0x3DC driver level, +0x3F4 distance driven (metres, float);
- *   a car (hle_forza.c 0xB0A50 hook; the player's has a CHumanDriver at +0x40): +0xBC place (from 1), +0x40C
+ *   a car (hle_forza.c World 0xB0610 hook; the player's has a CHumanDriver at +0x40): +0xBC place (from 1), +0x40C
  *     position, +0x458 velocity (m/s; its length is the speedometer's within 1%);
  *   screens on top (UI manager, hle_forza.c): results, gifts, purchases, decals, saved replays, the menus' flow;
  *   files the game opens (file.c): a track's .xb2 (which track loads), a Drivatar's DrivatarProfile.xml (+0x75, a
@@ -147,8 +147,8 @@ static void unlock(int a) {
 /* ---------------- the current profile, polled ---------------- */
 
 static uint32_t profile_ptr(void) {
-    uint32_t p = M32(0x5902C4u);
-    return p && M32(p) == 0x49235Cu ? p : 0;
+    uint32_t p = M32(0x58FCE4u); /* World's current-profile pointer (USA: 0x5902C4) */
+    return p && M32(p) == 0x491E0Cu ? p : 0; /* CPlayerProfile vtable in the World XBE */
 }
 
 /* the Drivatar save named as the profile: its lessons, a bit each (DrivatarProfile.xml +0x75) */

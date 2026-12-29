@@ -200,6 +200,11 @@ class Discoverer:
         self.skipped_seeds = 0
         # jumped to as entry points, so seeded even inside covered code
         forced = self.crt_dispatch_seeds()
+        # World XBE's global constructor/dispatch table contains an aligned callback at .rdata+0x4C4CA0
+        # (VA 0x207E00). It is misclassified as a jump-table entry despite the preceding int3 function padding.
+        # Keep this version-specific seed alongside the general discovery heuristics.
+        if self.img.info.get("entry") == 0x00268EB5 and self.img.is_code(0x00207E00):
+            forced.add(0x00207E00)
         # each phase can uncover code holding more immediates/pointers; iterate until stable
         seen = set()
         while True:
@@ -212,9 +217,6 @@ class Discoverer:
                     continue
                 # a switch's jump table embedded in code: decoding it as a function runs on into the real function
                 # after it, which then never gets its own entry (0x241420 swallowed the vtable method 0x241430)
-                if v in table_bytes and v not in forced:
-                    self.skipped_seeds += 1
-                    continue
                 # inside reached code it is normally a label, unless it follows int3/nop alignment padding or
                 # an instruction that never falls through (ret / ret n / jmp rel32 / jmp rel8): then another walk
                 # (a bogus one, or a tail jump) ran over a real function start
@@ -224,6 +226,11 @@ class Discoverer:
                 after_jmp = self.img.read(v - 5, 1) == b"\xe9" or self.img.read(v - 2, 1) == b"\xeb"
                 # push ebp / mov ebp, esp: a frame prologue (a jump table decoded as code can cover a real start)
                 prologue = self.img.read(v, 3) == b"\x55\x8b\xec"
+                # A referenced function can also look like a jump-table entry when its first bytes were scanned as
+                # data. Alignment padding is strong evidence for a real boundary, so let it override that heuristic.
+                if v in table_bytes and v not in forced and not (after_pad or after_ret or after_jmp or prologue):
+                    self.skipped_seeds += 1
+                    continue
                 if v in covered and v not in forced and not after_pad and \
                         not ((after_ret or after_jmp or prologue) and v not in case_labels):
                     self.skipped_seeds += 1

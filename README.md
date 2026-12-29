@@ -272,7 +272,8 @@ stops, press **Report this problem** on the page that says so.
 </details>
 <details><summary><b>Which version of the game does it need?</b></summary>
 
-Forza Motorsport (USA) (Rev 1), as an `.iso` (an XISO or a full-disc dump) or a folder with `Forza.xbe` and `media`.
+Forza Motorsport (USA) (Rev 1) or World, as an `.iso` (an XISO or a full-disc dump) or a folder with `Forza.xbe` and
+`media`.
 The launcher checks your copy as soon as you choose it, and says what it is if it is another one.
 </details>
 <details><summary><b>Why does the first Build download things?</b></summary>
