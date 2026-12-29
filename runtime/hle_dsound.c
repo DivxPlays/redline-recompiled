@@ -36,7 +36,7 @@ static void ret(X86Ctx *c, uint32_t value, int n) {
 /* guest object: 0 vtable (streams), 4 magic, 8 kind, 0xC refs, 0x10 data/callback, 0x14 size/context,
  * 0x18 voice index + 1, 0x1C max packets */
 enum { O_VTABLE = 0, O_MAGIC = 4, O_KIND = 8, O_REFS = 0xC, O_DATA = 0x10, O_SIZE = 0x14, O_VOICE = 0x18,
-       O_MAXPKT = 0x1C, O_BYTES = 0x20 };
+       O_MAXPKT = 0x1C, O_OWNED_DATA = 0x20, O_BYTES = 0x24 };
 enum { K_DEVICE = 1, K_BUFFER, K_STREAM };
 #define MAGIC 0x4C485344 /* "DSHL" */
 
@@ -743,6 +743,7 @@ static uint32_t create_buffer(uint32_t desc) {
     uint32_t o = new_object(K_BUFFER), bytes = desc ? M32(desc + 8) : 0;
     if (bytes) {
         M32(o + O_DATA) = guest_alloc(bytes, 16);
+        M32(o + O_OWNED_DATA) = M32(o + O_DATA);
         M32(o + O_SIZE) = bytes;
     }
     if (dslog() && desc)
@@ -815,6 +816,9 @@ void hle_IDirectSoundBuffer_SetBufferData(X86Ctx *c) { /* (buf, pvBufferData, dw
     if (dslog() > 1) fprintf(stderr, "[ds] SetBufferData %08X %08X %u\n", ARG(0), ARG(1), ARG(2));
     Voice *v = voice(ARG(0));
     EnterCriticalSection(&g_lock);
+    uint32_t owned = M32(ARG(0) + O_OWNED_DATA);
+    if (owned && owned != ARG(1)) guest_free(owned);
+    M32(ARG(0) + O_OWNED_DATA) = 0;
     M32(ARG(0) + O_DATA) = ARG(1);
     M32(ARG(0) + O_SIZE) = ARG(2);
     if (v) v->pos = 0, v->cache_addr[0] = v->cache_addr[1] = 0;
@@ -837,10 +841,13 @@ void hle_IDirectSoundBuffer_Unlock(X86Ctx *c) { ret(c, S_OK, 5); }
 void hle_IDirectSoundBuffer_Release(X86Ctx *c) {
     uint32_t o = ARG(0), refs = M32(o + O_REFS) ? --M32(o + O_REFS) : 0;
     Voice *v = voice(o);
-    if (!refs && v) {
+    if (!refs) {
         EnterCriticalSection(&g_lock);
-        v->obj = 0;
+        if (v) v->obj = 0;
         LeaveCriticalSection(&g_lock);
+        uint32_t owned = M32(o + O_OWNED_DATA);
+        if (owned) guest_free(owned);
+        guest_free(o);
     }
     ret(c, refs, 1);
 }
@@ -1102,6 +1109,7 @@ static void xmo_Release(X86Ctx *c) { /* the last release flushes: the caller fre
         EnterCriticalSection(&g_lock);
         if (v) v->obj = 0;
         LeaveCriticalSection(&g_lock);
+        guest_free(s);
     }
     ret(c, refs, 1);
 }

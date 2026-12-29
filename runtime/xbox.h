@@ -1,6 +1,7 @@
 /* Shared declarations between the loader (main.c) and the kernel HLE (kernel.c). */
 #pragma once
 #include "x86.h"
+#include "forza_addresses.h"
 
 /* a per-thread variable: clang's mingw target (the zig build) ignores __declspec(thread) and made them globals that
  * every thread shared */
@@ -45,17 +46,25 @@ extern const KImpl g_crypto_impls[]; /* crypto.c */
 void crypto_selftest(void);
 void mmx_selftest(void);
 
+enum {
+    GUEST_ALLOC_OTHER, GUEST_ALLOC_VIRTUAL, GUEST_ALLOC_CONTIGUOUS, GUEST_ALLOC_SYSTEM, GUEST_ALLOC_KERNEL_STACK,
+    GUEST_ALLOC_GPU, GUEST_ALLOC_POOL, GUEST_ALLOC_THREAD_STACK, GUEST_ALLOC_THREAD_TLS, GUEST_ALLOC_FIBER_STACK,
+    GUEST_ALLOC_KIND_COUNT
+};
 uint32_t guest_alloc(uint32_t size, uint32_t align);
+uint32_t guest_alloc_kind(uint32_t size, uint32_t align, unsigned kind);
 uint32_t guest_free(uint32_t va);       /* returns the freed block's size, 0 if va is not a block */
 uint32_t guest_block_size(uint32_t va); /* 0 if va is not a block */
 void guest_alloc_selftest(void);
 uint32_t kernel_alloc(uint32_t size);
 uint32_t guest_heap_top(void);
 void guest_heap_stats(uint32_t *live, uint32_t *top, uint32_t *free_bytes, uint32_t *largest);
+void guest_heap_log(void);
 void kernel_init(void);
 void game_load(void); /* runtime.c: the lifted game code (forza_recomp.dll), once g_mem is reserved */
 void kernel_call(X86Ctx *c, uint32_t ordinal);
 const char *guest_path_root(void);
+void mods_bkgdinst(void);
 
 uint32_t thread_env_init(X86Ctx *c, uint32_t stack_size, uint32_t tls_size);
 void thread_run_main(X86Ctx *c, uint32_t entry);
@@ -91,6 +100,7 @@ int cfg_video_lines(void);  /* main.c: VIDEOMODE 480 (default), 720 or 1080: the
 int cfg_saved(const char *key, int def);  /* main.c: recomp.ini [recomp] as saved, for the settings menu */
 void cfg_save(const char *key, int value);
 int cfg_get(const char *env, const char *key, int def); /* main.c: environment variable env, else as saved */
+void cfg_str(const char *key, char *out, int cap);
 #define DEF_RENDERSCALE 2  /* recomp.ini defaults the renderer and the settings menu share */
 #define DEF_ANISOTROPY 8
 #define DEF_FSR 1
@@ -129,6 +139,8 @@ int input_icon_state(void); /* hle_xinput.c: the prompts' device (BUTTON PROMPTS
 void input_set_prompts(int v); /* 0 auto, else DEV_* + 1 */
 void input_set_shoulders(int on); /* SHIFT ON SHOULDERS */
 void input_set_rumble(int percent); /* RUMBLE STRENGTH */
+void input_set_trigger_rumble(int port, uint16_t brake_slip, uint16_t accel_slip);
+void input_racing_actions(uint8_t *brake, uint8_t *accel, uint8_t *ebrake); /* configured player actions, 0-255 */
 enum { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_LT, BTN_RT, BTN_BLACK, BTN_WHITE, BTN_START, BTN_BACK, BTN_LEFT, BTN_DOWN,
        BTN_RIGHT, BTN_UP, BTN_COUNT }; /* the buttons a prompt can name */
 void icons_key_name(int button, wchar_t *t, int n); /* hle_xinput.c: the menu key standing in for a button */
