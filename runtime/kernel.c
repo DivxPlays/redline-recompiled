@@ -111,7 +111,7 @@ static uint32_t k_NtAllocateVirtualMemory(X86Ctx *c, const uint32_t *a) {
     }
     /* 64 KiB-aligned as on the Xbox, where that costs only address space; here each 4 KiB VirtualAlloc leaves a 60 KiB
      * hole. Page-aligned cut a 720p race load's heap top by 24 MB but crashed in 0027D540 (NOTES, GitHub #17) */
-    uint32_t base = guest_alloc(size, 0x10000);
+    uint32_t base = guest_alloc_kind(size, 0x10000, GUEST_ALLOC_VIRTUAL);
     M32(a[0]) = base;
     M32(a[2]) = size;
     if (g_nvm == MAX_VM_REGIONS) {
@@ -145,17 +145,21 @@ static uint32_t k_NtFreeVirtualMemory(X86Ctx *c, const uint32_t *a) {
 /* Contiguous memory lives at PHYS_ALIAS + physical, as on the Xbox: games range-check (Data | 0x80000000) against
  * pools carved from it (Forza's texture pool never got its blocks back while it sat at its low address) */
 static uint32_t k_MmAllocateContiguousMemory(X86Ctx *c, const uint32_t *a) {
-    return PHYS_ALIAS + guest_alloc(a[0], 4096);
+    return PHYS_ALIAS + guest_alloc_kind(a[0], 4096, GUEST_ALLOC_CONTIGUOUS);
 }
 static uint32_t k_MmAllocateContiguousMemoryEx(X86Ctx *c, const uint32_t *a) {
     /* (NumberOfBytes, LowestAcceptableAddress, HighestAcceptableAddress, Alignment, ProtectionType) */
-    return PHYS_ALIAS + guest_alloc(a[0], a[3] > 4096 ? a[3] : 4096);
+    return PHYS_ALIAS + guest_alloc_kind(a[0], a[3] > 4096 ? a[3] : 4096, GUEST_ALLOC_CONTIGUOUS);
 }
-static uint32_t k_MmAllocateSystemMemory(X86Ctx *c, const uint32_t *a) { return guest_alloc(a[0], 4096); }
+static uint32_t k_MmAllocateSystemMemory(X86Ctx *c, const uint32_t *a) {
+    return guest_alloc_kind(a[0], 4096, GUEST_ALLOC_SYSTEM);
+}
 static uint32_t k_MmFreeContiguousMemory(X86Ctx *c, const uint32_t *a) { guest_free(a[0]); return 0; }
 static uint32_t k_MmFreeSystemMemory(X86Ctx *c, const uint32_t *a) { guest_free(a[0]); return a[1]; }
 /* (NumberOfBytes, DebuggerThread) -> the stack's top (it grows down); (StackBase, StackLimit) */
-static uint32_t k_MmCreateKernelStack(X86Ctx *c, const uint32_t *a) { return guest_alloc(a[0], 4096) + a[0]; }
+static uint32_t k_MmCreateKernelStack(X86Ctx *c, const uint32_t *a) {
+    return guest_alloc_kind(a[0], 4096, GUEST_ALLOC_KERNEL_STACK) + a[0];
+}
 static uint32_t k_MmDeleteKernelStack(X86Ctx *c, const uint32_t *a) { guest_free(a[1]); return 0; }
 static uint32_t k_MmPersistContiguousMemory(X86Ctx *c, const uint32_t *a) { return 0; }
 static uint32_t k_MmGetPhysicalAddress(X86Ctx *c, const uint32_t *a) {
@@ -170,7 +174,7 @@ static uint32_t k_MmClaimGpuInstanceMemory(X86Ctx *c, const uint32_t *a) {
     /* (NumberOfBytes, *NumberOfPaddingBytes) -> end of the claimed region */
     if (a[1]) M32(a[1]) = 0;
     uint32_t size = a[0] == 0xFFFFFFFFu ? 0x5000 : a[0];
-    return guest_alloc(size, 4096) + size;
+    return guest_alloc_kind(size, 4096, GUEST_ALLOC_GPU) + size;
 }
 static uint32_t k_MmQueryStatistics(X86Ctx *c, const uint32_t *a) {
     /* MM_STATISTICS: Length, TotalPhysicalPages, AvailablePages, VirtualMemoryBytesCommitted, ... */
@@ -210,7 +214,9 @@ static uint32_t k_NtQueryVirtualMemory(X86Ctx *c, const uint32_t *a) {
     M32(out + 24) = committed ? MEM_PRIVATE : 0;
     return STATUS_SUCCESS;
 }
-static uint32_t k_ExAllocatePoolWithTag(X86Ctx *c, const uint32_t *a) { return guest_alloc(a[0], 16); }
+static uint32_t k_ExAllocatePoolWithTag(X86Ctx *c, const uint32_t *a) {
+    return guest_alloc_kind(a[0], 16, GUEST_ALLOC_POOL);
+}
 static uint32_t k_ExFreePool(X86Ctx *c, const uint32_t *a) { guest_free(a[0]); return 0; }
 
 /* ---------------- time ---------------- */

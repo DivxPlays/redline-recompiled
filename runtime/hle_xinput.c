@@ -106,6 +106,11 @@ static void poll_wheel(int front);
 
 static DWORD WINAPI sdl_thread(void *ready) {
     thread_name("input");
+    if (getenv("NO_CONTROLLER")) {
+        fprintf(stderr, "[input] controller polling disabled for automated test\n");
+        SetEvent(ready);
+        return 0;
+    }
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); /* the window belongs to another thread */
     wheel_start();
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
@@ -181,6 +186,7 @@ static DWORD WINAPI sdl_thread(void *ready) {
 }
 
 static void input_start(void) {
+    if (getenv("NO_CONTROLLER")) return;
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     BOOL pending;
     if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {

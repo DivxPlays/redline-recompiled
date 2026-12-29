@@ -72,8 +72,26 @@ void memwatch_poll(void) { /* the watchdog, once a second */
 static struct { uint32_t base, size; } g_free[MAX_FREE];
 static int g_nfree;
 #define BLOCK_SLOTS (1u << 16) /* open addressing on the block's address; va 0 marks an empty slot */
-static struct { uint32_t va, size; } g_blocks[BLOCK_SLOTS];
+static struct { uint32_t va, size; uint8_t kind; } g_blocks[BLOCK_SLOTS];
 static uint32_t g_nblocks, g_live; /* blocks handed out, and their bytes */
+static uint32_t g_kind_blocks[GUEST_ALLOC_KIND_COUNT], g_kind_live[GUEST_ALLOC_KIND_COUNT];
+static uint32_t g_kind_total_blocks[GUEST_ALLOC_KIND_COUNT], g_kind_total_bytes[GUEST_ALLOC_KIND_COUNT];
+static const char *g_kind_names[GUEST_ALLOC_KIND_COUNT] = {
+    "other", "virtual", "contiguous", "system", "kernel-stack", "gpu", "pool", "thread-stack", "thread-tls",
+    "fiber-stack"};
+static void guest_heap_alignment_stats(uint32_t size, uint32_t align, uint32_t *largest, unsigned *fit) {
+    *largest = 0, *fit = 0;
+    for (int i = 0; i < g_nfree; i++) {
+        uint32_t b = g_free[i].base, e = b + g_free[i].size, a = (b + align - 1) & ~(align - 1);
+        uint32_t n = a < e ? e - a : 0;
+        if (n > *largest) *largest = n;
+        if (n >= size) (*fit)++;
+    }
+    uint32_t a = (g_heap_top + align - 1) & ~(align - 1);
+    uint32_t n = a < GUEST_RAM_END ? GUEST_RAM_END - a : 0;
+    if (n > *largest) *largest = n;
+    if (n >= size) (*fit)++;
+}
 
 static uint32_t block_hash(uint32_t va) { return (va >> 4) * 2654435761u >> 16; }
 static uint32_t block_slot(uint32_t va) { /* va's slot, or the empty slot where it would go */
@@ -130,7 +148,25 @@ void guest_heap_stats(uint32_t *live, uint32_t *top, uint32_t *free_bytes, uint3
     }
 }
 
-uint32_t guest_alloc(uint32_t size, uint32_t align) {
+void guest_heap_log(void) {
+    uint32_t live, top, free_bytes, largest;
+    guest_heap_stats(&live, &top, &free_bytes, &largest);
+    uint32_t largest_4k, largest_64k;
+    unsigned fit_4k, fit_64k;
+    guest_heap_alignment_stats(0x1000, 0x1000, &largest_4k, &fit_4k);
+    guest_heap_alignment_stats(0x1000, 0x10000, &largest_64k, &fit_64k);
+    uint32_t tail = GUEST_RAM_END > g_heap_top ? GUEST_RAM_END - g_heap_top : 0;
+    fprintf(stderr, "[heap] top=%X tail=%X live=%X blocks=%u free=%X ranges=%d largest=%X "
+                    "largest-4k@4k=%X fit-4k@4k=%u largest-4k@64k=%X fit-4k@64k=%u\n",
+            top, tail, live, g_nblocks, free_bytes, g_nfree, largest, largest_4k, fit_4k, largest_64k, fit_64k);
+    for (unsigned i = 0; i < GUEST_ALLOC_KIND_COUNT; i++)
+        if (g_kind_blocks[i] || g_kind_total_blocks[i])
+            fprintf(stderr, "[heap] %-13s live=%X blocks=%u total=%X allocations=%u\n", g_kind_names[i],
+                    g_kind_live[i], g_kind_blocks[i], g_kind_total_bytes[i], g_kind_total_blocks[i]);
+}
+
+uint32_t guest_alloc_kind(uint32_t size, uint32_t align, unsigned kind) {
+    if (kind >= GUEST_ALLOC_KIND_COUNT) kind = GUEST_ALLOC_OTHER;
     if (align < 16) align = 16;
     size = size ? (size + 15) & ~15u : 16;
     uint32_t va = 0;
@@ -154,9 +190,17 @@ uint32_t guest_alloc(uint32_t size, uint32_t align) {
         va = (g_heap_top + align - 1) & ~(align - 1);
         if (va + size < va || va + size > GUEST_RAM_END) {
             uint32_t live, top, free_bytes, largest;
+            uint32_t aligned_largest;
+            unsigned aligned_fit;
             guest_heap_stats(&live, &top, &free_bytes, &largest);
-            fprintf(stderr, "guest heap exhausted (want %X aligned %X at %08X; %d free ranges, %X bytes, the largest %X; "
-                    "%u live blocks, %X bytes)\n", size, align, va, g_nfree, free_bytes, largest, g_nblocks, live);
+            guest_heap_alignment_stats(size, align, &aligned_largest, &aligned_fit);
+            uint32_t caller = t_ctx ? t_ctx->last_fn : 0;
+            fprintf(stderr, "guest heap exhausted (want %X aligned %X at %08X; source %s caller %08X; %d free ranges, "
+                            "%X bytes, the largest %X; %u live blocks, %X bytes)\n",
+                    size, align, va, g_kind_names[kind], caller, g_nfree, free_bytes, largest, g_nblocks, live);
+            fprintf(stderr, "[heap] failed request size=%X align=%X aligned-largest=%X fitting-ranges=%u\n", size,
+                    align, aligned_largest, aligned_fit);
+            guest_heap_log();
             for (int i = 0; i < 64 && g_alloc_by_fn[i].fn; i++)
                 if (g_alloc_by_fn[i].bytes >= 0x100000)
                     fprintf(stderr, "  by %08X: %u allocations, %X bytes\n", g_alloc_by_fn[i].fn, g_alloc_by_fn[i].n,
@@ -168,7 +212,12 @@ uint32_t guest_alloc(uint32_t size, uint32_t align) {
         if (va > gap) free_range(gap, va - gap); /* what the alignment skipped */
     }
     uint32_t s = block_slot(va);
-    if (g_nblocks < BLOCK_SLOTS * 3 / 4) g_blocks[s].va = va, g_blocks[s].size = size, g_nblocks++, g_live += size;
+    if (g_nblocks < BLOCK_SLOTS * 3 / 4) {
+        g_blocks[s].va = va, g_blocks[s].size = size, g_blocks[s].kind = (uint8_t)kind;
+        g_nblocks++, g_live += size;
+        g_kind_blocks[kind]++, g_kind_live[kind] += size;
+    }
+    g_kind_total_blocks[kind]++, g_kind_total_bytes[kind] += size;
     uint32_t fn = t_ctx ? t_ctx->last_fn : 0;
     int k = 0;
     while (k < 63 && g_alloc_by_fn[k].fn && g_alloc_by_fn[k].fn != fn) k++;
@@ -179,14 +228,19 @@ uint32_t guest_alloc(uint32_t size, uint32_t align) {
     return va;
 }
 
+uint32_t guest_alloc(uint32_t size, uint32_t align) { return guest_alloc_kind(size, align, GUEST_ALLOC_OTHER); }
+
 /* returns a block guest_alloc handed out (any RAM alias of its address); returns its size, 0 if va is not one */
 uint32_t guest_free(uint32_t va) {
     if (va - PHYS_ALIAS < GUEST_RAM_END) va -= PHYS_ALIAS;
     else if (va - WC_ALIAS < GUEST_RAM_END) va -= WC_ALIAS;
     uint32_t s = block_slot(va), size = g_blocks[s].size;
     if (!g_blocks[s].va) return 0;
+    unsigned kind = g_blocks[s].kind;
     block_remove(s);
     g_nblocks--, g_live -= size;
+    if (kind < GUEST_ALLOC_KIND_COUNT && g_kind_blocks[kind])
+        g_kind_blocks[kind]--, g_kind_live[kind] -= size;
     free_range(va, size);
     return size;
 }
@@ -246,6 +300,9 @@ void cfg_save(const char *key, int value) {
 int cfg_get(const char *env, const char *key, int def) {
     const char *s = getenv(env);
     return s ? atoi(s) : cfg_saved(key, def);
+}
+void cfg_str(const char *key, char *out, int cap) {
+    GetPrivateProfileStringA("recomp", key, "", out, (DWORD)cap, ini_path());
 }
 
 int cfg_widescreen(void) {
@@ -656,9 +713,15 @@ int main(int argc, char **argv) {
     }
 
     load_xbe(xbe);
+    if (g_xbe.entry != FORZA_XBE_ENTRY) {
+        fprintf(stderr, "%s was built for Forza Motorsport (%s), but this XBE has entry point %08X; rebuild from the launcher\n",
+                xbe, FORZA_PROFILE_NAME, g_xbe.entry);
+        fatal_exit(1);
+    }
     forza_init();
     achieve_init();
     kernel_init();
+    mods_bkgdinst();
 
     static X86Ctx ctx;
     thread_env_init(&ctx, 256 * 1024, 0);

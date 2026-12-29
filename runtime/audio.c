@@ -106,12 +106,18 @@ void audio_chime(void) {
 }
 
 static void pull(float *buf, uint32_t frames) {
+    static int muted = -1;
+    if (muted < 0) muted = getenv("MUTE") != NULL;
     g_mix(buf, frames, g_mixed);
     LONG at = g_chime_pos, pos = at;
     for (uint32_t i = 0; g_chime && pos >= 0 && i < frames && (uint32_t)pos < g_chime_n; i++, pos++)
         buf[(size_t)i * g_mixed] += g_chime[2 * pos], buf[(size_t)i * g_mixed + 1] += g_chime[2 * pos + 1];
     if (at >= 0) InterlockedCompareExchange(&g_chime_pos, (uint32_t)pos >= g_chime_n ? -1 : pos, at); /* unless restarted */
     record(buf, frames);
+    if (muted) {
+        memset(buf, 0, (size_t)frames * g_mixed * sizeof *buf);
+        return;
+    }
     if (g_device == 8) /* 7.1 from 5.1, in place from the end: the back pair to the sides, and softer to the back */
         for (uint32_t i = frames; i-- > 0;) {
             const float *o = buf + (size_t)i * 6;
@@ -223,5 +229,6 @@ static DWORD WINAPI audio_thread(void *p) {
 
 void audio_start(void (*mix)(float *out, uint32_t frames, int channels)) {
     g_mix = mix;
+    if (getenv("MUTE")) fprintf(stderr, "[audio] output muted for test run\n");
     CreateThread(NULL, 0, audio_thread, NULL, 0, NULL);
 }
