@@ -1,7 +1,9 @@
 /* Forza-specific host replacements: the enhancements that need the game's own code to choose differently. */
 #include <windows.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <ctype.h>
 #include <math.h>
 
@@ -97,6 +99,162 @@ void forza_init(void) {
  * they are faithful; drive a race by hand for that.
  * shortcut: not in a Drivatar lesson (no opponents): the AI's planning there reads a list the race never set up (null
  * [this+0x4C] in 0x2518D0, reached from the AI's step) and the game stops; lessons are driven by hand or W. */
+static uint16_t slip_ramp(float slip, float deadzone, float full_scale, float exponent) {
+    if (!isfinite(slip) || slip <= deadzone) return 0;
+    float t = (slip - deadzone) / (full_scale - deadzone);
+    if (t > 1.0f) t = 1.0f;
+    /* A concave curve brings more of the output into the first part of the ramp. */
+    float strength = 1.5f * powf(t, exponent);
+    if (strength > 1.0f) strength = 1.0f;
+    return (uint16_t)(strength * 65535.0f);
+}
+
+static uint16_t brake_slip_rumble(float slip) {
+    /* Early, progressive warning before the grip breaks. */
+    return slip_ramp(slip, 2.0f, 25.0f, 0.60f);
+}
+
+static int trigger_gain_percent(void) {
+    static int gain = -1;
+    if (gain < 0) gain = cfg_get("TRIGGERGAIN", "triggergain", 150);
+    return gain;
+}
+
+static uint16_t accel_slip_rumble(float slip) {
+    /* Wheelspin starts earlier than before and builds strongly from low slip. */
+    return slip_ramp(slip, 2.5f, 25.0f, 0.75f);
+}
+static uint32_t g_trigger_player_car;
+static uint32_t g_trigger_seen_base[32];
+/* The game's own four-wheel slip pass (0x2C410): aggregate its result once per four wheels. */
+extern GuestFn o_0002C410;
+void hle_ForzaWheelSlip(X86Ctx *c) {
+    uint32_t base = ARG(0), wheel = ARG(1), result_ctx = c->ecx;
+    int trace = getenv("TRIGGERTRACE") != NULL;
+    o_0002C410(c);
+
+    /* The candidate wheel-physics object links back to the player's CCar at +0x3250.
+     * AI cars have different CCar pointers here, so only this object's slip may rumble. */
+    if (g_trigger_player_car && M32(base + 0x3250u) != g_trigger_player_car) return;
+
+    static unsigned valid;
+    static uint32_t old_wheel[4];
+    static unsigned old_contact[4];
+    static float old_l[4], old_d[4], old_r[4];
+    static float batch_max, batch_driven_max, batch_handbrake_max;
+    static unsigned batch_drivetrain;
+    static float batch_l[4], batch_d[4];
+    static unsigned batch_contact;
+    static int last_trace_phase = -1;
+    static ULONGLONG last_trace_log;
+    /* The hook is called once per wheel, but its global call order can drift
+     * when physics updates are interleaved. Derive the axle index from the
+     * wheel object's address instead of assigning indices by call count. */
+    uint32_t first_wheel = base + 0xE84u;
+    if (wheel < first_wheel) return;
+    uint32_t wheel_offset = wheel - first_wheel;
+    if (wheel_offset % 0x2D8u != 0 || wheel_offset / 0x2D8u >= 4) return;
+    unsigned i = wheel_offset / 0x2D8u;
+    if (trace && i == 0) {
+        unsigned n;
+        for (n = 0; n < 32 && g_trigger_seen_base[n] && g_trigger_seen_base[n] != base; n++) {}
+        if (n < 32 && !g_trigger_seen_base[n]) {
+            g_trigger_seen_base[n] = base;
+            int car_link = -1, physics_link = -1;
+            if (g_trigger_player_car) {
+                for (unsigned off = 0; off < 0x3000; off += 4) {
+                    uint32_t ptr = M32(g_trigger_player_car + off);
+                    if (ptr >= base && ptr < base + 0x1000u) { car_link = (int)off; break; }
+                }
+                for (unsigned off = 0; off < 0xE84; off += 4) {
+                    uint32_t ptr = M32(base + off);
+                    if (ptr >= g_trigger_player_car && ptr < g_trigger_player_car + 0x1000u) {
+                        physics_link = (int)off; break;
+                    }
+                }
+            }
+            fprintf(stderr, "[trigger] wheel-context base=%08X player-car=%08X delta=%08X is-player=%d car-link=+%03X physics-link=+%03X\n",
+                    base, g_trigger_player_car, base - g_trigger_player_car, base == g_trigger_player_car,
+                    car_link, physics_link);
+        }
+    }
+    float longitudinal = MF32(wheel + 0x1C8u), lateral = MF32(wheel + 0x1D0u);
+    float computed = MF32(result_ctx + 0x2Cu);
+    unsigned contact = M8(wheel + 0x134u) != 0;
+    float combined_slip = sqrtf(longitudinal * longitudinal + lateral * lateral);
+    /* The physics object starts 0x10 before the hook's base: wheel0 is base+0xEA4,
+     * while the loaded drivetrain enum is root+0x1B1C (NonUpgradeData.Type). */
+    unsigned drivetrain = M32(base + 0x1B0Cu); /* FWD=0, RWD=1, AWD=2 */
+    if (i == 0) batch_drivetrain = drivetrain;
+    batch_l[i] = longitudinal;
+    batch_d[i] = lateral;
+    if (contact) batch_contact |= 1u << i;
+    if (contact && isfinite(combined_slip)) {
+        if (combined_slip > batch_max) batch_max = combined_slip;
+        /* The log confirms wheel indices 0/1 are the driven axle on FWD cars,
+         * while indices 2/3 are the driven axle on RWD cars. */
+        int driven = drivetrain > 2 || drivetrain == 2 || (drivetrain == 0 && i < 2) ||
+                     (drivetrain == 1 && i >= 2);
+        if (driven && combined_slip > batch_driven_max) batch_driven_max = combined_slip;
+        if (i >= 2 && combined_slip > batch_handbrake_max) batch_handbrake_max = combined_slip;
+    }
+
+    if (trace && (!(valid & (1u << i)) || old_wheel[i] != wheel || old_contact[i] != contact ||
+                  fabsf(old_l[i] - longitudinal) > 0.05f || fabsf(old_d[i] - lateral) > 0.1f ||
+                  fabsf(old_r[i] - computed) > 0.1f)) {
+        fprintf(stderr, "[trigger] game-wheel idx=%u base=%08X wheel=%08X contact=%u L=%.4f D=%.4f result=%.4f combined=%.4f\n",
+                i, base, wheel, contact, longitudinal, lateral, computed, combined_slip);
+        old_wheel[i] = wheel; old_contact[i] = contact;
+        old_l[i] = longitudinal; old_d[i] = lateral; old_r[i] = computed;
+        valid |= 1u << i;
+    }
+
+    if (i == 3) {
+        float gained_brake = batch_max * (float)trigger_gain_percent() / 100.0f;
+        uint8_t pedal_brake = 0, pedal_accel = 0, ebrake = 0;
+        input_racing_actions(&pedal_brake, &pedal_accel, &ebrake);
+        /* Gas rumble follows only the drivetrain's driven axle. */
+        float accel_slip = batch_driven_max;
+        float gained_accel = accel_slip * (float)trigger_gain_percent() / 100.0f;
+        uint16_t brake = forza_racing() ? brake_slip_rumble(gained_brake) : 0;
+        uint16_t accel = forza_racing() ? accel_slip_rumble(gained_accel) : 0;
+        input_set_trigger_rumble(0, brake, accel);
+        if (trace) {
+            float max_lateral = 0.0f;
+            for (unsigned w = 0; w < 4; w++)
+                if ((batch_contact & (1u << w)) && fabsf(batch_d[w]) > max_lateral)
+                    max_lateral = fabsf(batch_d[w]);
+            int phase = ebrake >= 128 && max_lateral >= 2.0f ? 3
+                      : pedal_accel >= 240 && pedal_brake < 40 ? 1
+                      : pedal_brake >= 240 && pedal_accel < 40 ? 2
+                      : ebrake >= 128 ? 6
+                      : pedal_accel >= 128 && pedal_brake >= 128 ? 7
+                      : pedal_accel >= 128 ? 4
+                      : pedal_brake >= 128 ? 5 : 0;
+            static const char *const phase_name[] = {
+                "coast", "full-throttle", "full-brake", "handbrake-drift", "accelerating", "braking",
+                "handbrake", "mixed-pedals"
+            };
+            ULONGLONG now = GetTickCount64();
+            if (phase != last_trace_phase || now - last_trace_log >= 250) {
+                fprintf(stderr, "[trigger] sample phase=%s gas=%u brake=%u handbrake=%u ",
+                        phase_name[phase], pedal_accel, pedal_brake, ebrake);
+                for (unsigned w = 0; w < 4; w++)
+                    fprintf(stderr, "w%u=%s(%.3f,%.3f) ", w,
+                            batch_contact & (1u << w) ? "" : "off/", batch_l[w], batch_d[w]);
+                static const char *const drive_name[] = {"FWD", "RWD", "AWD"};
+                fprintf(stderr, "drivetrain=%s(%u) all-max=%.3f driven-max=%.3f handbrake-rear-max=%.3f "
+                                "rumble-brake=%u rumble-accel=%u racing=%d\n",
+                        batch_drivetrain <= 2 ? drive_name[batch_drivetrain] : "unknown", batch_drivetrain,
+                        batch_max, batch_driven_max, batch_handbrake_max, brake, accel, forza_racing());
+                last_trace_phase = phase;
+                last_trace_log = now;
+            }
+        }
+        batch_max = batch_driven_max = batch_handbrake_max = 0.0f;
+        batch_contact = 0;
+    }
+}
 static uint32_t g_auto_car, g_auto_ai; /* the player's car and its AI during 0xB0A50 */
 
 /* Force feedback, from player 1's car as the physics' last step left it: +0x10 is its body, with the mean sideways force

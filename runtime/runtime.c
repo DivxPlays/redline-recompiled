@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "xbox.h"
+#include "forza_addresses.h"
 
 uint8_t *g_mem;
 
@@ -12,7 +13,10 @@ uint8_t *g_mem;
  * (o_) the hle_*.c wrappers call */
 static const FuncEntry *g_func_table;
 static uint32_t g_func_count;
-GuestFn o_000340C0, o_000597E0, o_00077450, o_000774A0, o_00098230, o_000B0A50, o_000D2550, o_000D3240, o_000D6510, o_000D9950,
+GuestFn o_000340C0, o_000597E0, o_00098230, o_000B0A50, o_000D2550, o_000D3240, o_000D6510, o_000D9950,
+    FORZA_ORIG_STRING_LOOKUP, FORZA_ORIG_HUMAN_CONTROLS, FORZA_ORIG_UI_SWITCH, FORZA_ORIG_CAR_DRIVERS,
+    FORZA_ORIG_MAIN_MENU, FORZA_ORIG_BINK_OPEN, FORZA_ORIG_BINK_COPY, FORZA_ORIG_LOCK_2D_SURFACE, FORZA_ORIG_DMA_CREATE;
+GuestFn o_00077450, o_000774A0,
     o_00121110, o_001E3290, o_001FA7B0, o_00265CC0, o_00265CDF, o_00265D96, o_00265FBE, o_0035B040, o_003A99B0, o_003ACF90, o_003BFCA0,
     o_003C2A52, o_00411E76;
 
@@ -23,10 +27,19 @@ void game_load(void) {
         {"o_000B0A50", &o_000B0A50}, {"o_000D2550", &o_000D2550}, {"o_00121110", &o_00121110},
         {"o_001E3290", &o_001E3290}, {"o_001FA7B0", &o_001FA7B0}, {"o_0035B040", &o_0035B040},
         {"o_003A99B0", &o_003A99B0}, {"o_003ACF90", &o_003ACF90}, {"o_003BFCA0", &o_003BFCA0},
-        {"o_003C2A52", &o_003C2A52}, {"o_00077450", &o_00077450}, {"o_000774A0", &o_000774A0},
-        {"o_00265CC0", &o_00265CC0}, {"o_00265CDF", &o_00265CDF}, {"o_00265D96", &o_00265D96},
-        {"o_00265FBE", &o_00265FBE}, {"o_00411E76", &o_00411E76}, {"o_000D9950", &o_000D9950},
-        {"o_000D3240", &o_000D3240}, {"o_000D6510", &o_000D6510}};
+        {"o_003C2A52", &o_003C2A52},
+        {FORZA_EXPORT_STRING_LOOKUP, &FORZA_ORIG_STRING_LOOKUP}, {FORZA_EXPORT_HUMAN_CONTROLS, &FORZA_ORIG_HUMAN_CONTROLS},
+        {FORZA_EXPORT_UI_SWITCH, &FORZA_ORIG_UI_SWITCH}, {FORZA_EXPORT_CAR_DRIVERS, &FORZA_ORIG_CAR_DRIVERS},
+        {FORZA_EXPORT_MAIN_MENU, &FORZA_ORIG_MAIN_MENU}, {FORZA_EXPORT_BINK_OPEN, &FORZA_ORIG_BINK_OPEN},
+        {FORZA_EXPORT_BINK_COPY, &FORZA_ORIG_BINK_COPY}, {FORZA_EXPORT_LOCK_2D_SURFACE, &FORZA_ORIG_LOCK_2D_SURFACE},
+        {FORZA_EXPORT_DMA_CREATE, &FORZA_ORIG_DMA_CREATE},
+        {"o_00077450", &o_00077450}, {"o_000774A0", &o_000774A0},
+        {"o_00265CC0", &o_00265CC0}, {"o_00265CDF", &o_00265CDF},
+        {"o_00265D96", &o_00265D96}, {"o_00265FBE", &o_00265FBE},
+        {"o_00411E76", &o_00411E76},
+        {"o_000D3240", &o_000D3240}, {"o_000D6510", &o_000D6510},
+        {"o_000D9950", &o_000D9950},
+    };
     char path[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
     char *slash = n ? strrchr(path, '\\') : NULL;
@@ -39,11 +52,18 @@ void game_load(void) {
     const uint32_t *count = (const uint32_t *)GetProcAddress(dll, "g_func_count");
     uint8_t **mem = (uint8_t **)GetProcAddress(dll, "g_mem");
     g_func_table = (const FuncEntry *)GetProcAddress(dll, "g_func_table");
-    int ok = count && mem && g_func_table;
-    for (size_t i = 0; ok && i < sizeof origs / sizeof origs[0]; i++) ok = (*origs[i].fn = (GuestFn)GetProcAddress(dll, origs[i].name)) != NULL;
-    if (!ok) {
+    if (!count || !mem || !g_func_table) {
         fprintf(stderr, "%s is from another version of the runtime: build the game again in the launcher\n", path);
         fatal_exit(1);
+    }
+    for (size_t i = 0; i < sizeof origs / sizeof origs[0]; i++) {
+        *origs[i].fn = (GuestFn)GetProcAddress(dll, origs[i].name);
+        /* Profile-specific HLE originals are mandatory. The remaining originals belong to optional
+         * USA-only HLEs and may not be present in a World lift. */
+        if (!*origs[i].fn && i < 9) {
+            fprintf(stderr, "%s is missing required game export %s; rebuild the game for this XBE\n", path, origs[i].name);
+            fatal_exit(1);
+        }
     }
     g_func_count = *count;
     *mem = g_mem;

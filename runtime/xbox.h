@@ -129,6 +129,8 @@ int input_icon_state(void); /* hle_xinput.c: the prompts' device (BUTTON PROMPTS
 void input_set_prompts(int v); /* 0 auto, else DEV_* + 1 */
 void input_set_shoulders(int on); /* SHIFT ON SHOULDERS */
 void input_set_rumble(int percent); /* RUMBLE STRENGTH */
+void input_set_trigger_rumble(int port, uint16_t brake_slip, uint16_t accel_slip);
+void input_racing_actions(uint8_t *brake, uint8_t *accel, uint8_t *ebrake); /* configured player actions, 0-255 */
 enum { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_LT, BTN_RT, BTN_BLACK, BTN_WHITE, BTN_START, BTN_BACK, BTN_LEFT, BTN_DOWN,
        BTN_RIGHT, BTN_UP, BTN_COUNT }; /* the buttons a prompt can name */
 void icons_key_name(int button, wchar_t *t, int n); /* hle_xinput.c: the menu key standing in for a button */
